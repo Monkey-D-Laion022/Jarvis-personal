@@ -1,6 +1,6 @@
 name: 1 - Descomprimir ZIP
 
-# Extrae JARVIS-Android-Fase1.zip, sube los archivos del proyecto a la raiz del repo y borra el ZIP.
+# Extrae jarvis-port-src.zip (que contiene otro ZIP adentro), sube los archivos del proyecto a la raiz del repo y borra los ZIPs.
 # Se ejecuta a mano: pestana Actions -> "1 - Descomprimir ZIP" -> Run workflow.
 
 on:
@@ -16,20 +16,26 @@ jobs:
       - uses: actions/checkout@v4
       - name: Extraer y commitear
         run: |
-          unzip -q -o JARVIS-Android-Fase1.zip -d tmp_zip
-          # GitHub no deja que un workflow modifique .github/workflows con el token por defecto,
-          # por eso se excluyen .github y bootstrap (el workflow de build se crea a mano).
-          rsync -a --exclude='.github' --exclude='bootstrap' tmp_zip/JARVIS-Android/ ./
-          rm -rf tmp_zip
-          # Borra el ZIP del repo una vez extraido (si hace falta volver a extraer, hay que subirlo de nuevo).
-          rm -f JARVIS-Android-Fase1.zip
+          # 1. Descomprime el ZIP exterior que subiste
+          unzip -q -o jarvis-port-src.zip -d tmp_zip_outer
+          
+          # 2. Busca el ZIP interior (jarvis-port-src.zip) y lo descomprime
+          unzip -q -o tmp_zip_outer/jarvis-port-src.zip -d tmp_zip_inner
+          
+          # 3. Copia los archivos del proyecto a la raiz (excluyendo .github y bootstrap)
+          rsync -a --exclude='.github' --exclude='bootstrap' tmp_zip_inner/ ./
+          
+          # 4. Borra los archivos temporales y el ZIP original
+          rm -rf tmp_zip_outer tmp_zip_inner
+          rm -f jarvis-port-src.zip
+          
+          # 5. Configura Git y commitea
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           if git diff --cached --quiet; then
             echo "No hay cambios para commitear."
           else
-            git commit -m "Extraer proyecto JARVIS-Android Fase 1 y borrar el ZIP"
+            git commit -m "Extraer proyecto Jarvis y borrar el ZIP"
             git push
           fi
-          
