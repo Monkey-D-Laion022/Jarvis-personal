@@ -17,10 +17,6 @@ import retrofit2.http.POST
 import retrofit2.http.Url
 import java.util.concurrent.TimeUnit
 
-/**
- * Proveedor OpenAI-compatible. Todos usan el mismo contrato HTTP:
- * `POST /chat/completions` con `Authorization: Bearer <key>`.
- */
 data class CloudProvider(
     val id: String,
     val displayName: String,
@@ -66,22 +62,6 @@ private interface OpenAiCompatibleApi {
     ): Response<OpenAiChatResponse>
 }
 
-/**
- * Motor de nube con cadena de fallback gratuita.
- *
- * Orden:
- *  1. OpenRouter (modelos `:free`)
- *  2. Groq
- *  3. Hugging Face (Inference Providers, API OpenAI-compatible)
- *  4. Kimi / Moonshot
- *  5. GLM / Zhipu
- *
- * Ante HTTP 429 (rate limit), 402 (sin saldo), 401/403 (key inválida), 5xx,
- * timeout, respuesta vacía o error de red, se salta automáticamente al siguiente.
- *
- * Seguridad: las claves viven en SharedPreferences privadas de la app. Para una
- * build de producción conviene moverlas a EncryptedSharedPreferences / Keystore.
- */
 class CloudAiEngine(
     private val settings: SettingsStore,
     private val client: OkHttpClient = defaultClient(),
@@ -96,16 +76,10 @@ class CloudAiEngine(
         .build()
         .create(OpenAiCompatibleApi::class.java)
 
-    /** Proveedores que tienen una API Key configurada, en orden de prioridad. */
     fun configuredProviders(): List<CloudProvider> = providerCatalog().filter { it.apiKey.isNotBlank() }
 
-    /** Nombres legibles de los proveedores listos para usar. */
     fun configuredProviderNames(): List<String> = configuredProviders().map { it.displayName }
 
-    /**
-     * Devuelve también qué proveedor respondió, para mostrar "Nube · OpenRouter"
-     * en la burbuja del chat.
-     */
     suspend fun generateWithProvider(
         prompt: String,
         history: List<ChatTurn>,
@@ -183,7 +157,6 @@ class CloudAiEngine(
                 CloudAiResult.Success(text, provider.displayName)
             }
         } catch (c: kotlinx.coroutines.CancellationException) {
-            // No convertir una cancelación del usuario/timeout total en un fallback.
             throw c
         } catch (t: Throwable) {
             CloudAiResult.Failure(t.message ?: t::class.java.simpleName)
@@ -199,7 +172,6 @@ class CloudAiEngine(
             OpenAiMessage("system", settings.cloudSystemPrompt + addressBlock),
         )
 
-        // Evita duplicar el mensaje actual si el historial ya lo incluye.
         val turns = if (
             history.lastOrNull()?.fromUser == true &&
             history.last().text.trim() == prompt.trim()
@@ -262,8 +234,6 @@ class CloudAiEngine(
     )
 
     companion object {
-        // 5 proveedores × 20 s = 100 s, dentro del timeout total de la nube
-        // (110 s por defecto). Si un proveedor no contesta, se pasa al siguiente.
         private const val PROVIDER_TIMEOUT_MS = 20_000L
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
