@@ -1,16 +1,29 @@
+package com.jarvis.android.feature.settings
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
 import com.jarvis.android.core.settings.CloudKey
 import com.jarvis.android.core.voice.ElevenLabsVoices
 import com.jarvis.android.feature.JarvisUiState
+
 @OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
     ui: JarvisUiState,
     systemInfo: String,
+    onUseLlm: (Boolean) -> Unit,
     onUseCloudMode: (Boolean) -> Unit,
     onVoiceEnabled: (Boolean) -> Unit,
     onUseCloudVoice: (Boolean) -> Unit,
@@ -18,18 +31,21 @@ import com.jarvis.android.feature.JarvisUiState
     onElevenLabsKey: (String) -> Unit,
     onElevenLabsVoice: (String) -> Unit,
     onAddressAs: (String) -> Unit,
+    onClearChat: () -> Unit,
     onRefreshVoice: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     LaunchedEffect(Unit) { onRefreshVoice() }
 
     Column(
-        Modifier
+        modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        Text("Ajustes", style = MaterialTheme.typography.titleMedium)
 
-        // ---------- Identidad ----------
         Text("Identidad", style = MaterialTheme.typography.titleSmall)
         OutlinedTextField(
             value = ui.addressAs,
@@ -42,7 +58,6 @@ import com.jarvis.android.feature.JarvisUiState
 
         HorizontalDivider()
 
-        // ---------- Modelo local ----------
         Text("Modelo local", style = MaterialTheme.typography.titleSmall)
         SwitchRow(
             title = "Usar modelo LLM para chat",
@@ -53,7 +68,6 @@ import com.jarvis.android.feature.JarvisUiState
 
         HorizontalDivider()
 
-        // ---------- Modo híbrido / nube ----------
         Text("Modo híbrido (nube gratuita)", style = MaterialTheme.typography.titleSmall)
         SwitchRow(
             title = "Modo Nube",
@@ -96,7 +110,6 @@ import com.jarvis.android.feature.JarvisUiState
 
         HorizontalDivider()
 
-        // ---------- Voz ----------
         Text("Voz", style = MaterialTheme.typography.titleSmall)
         SwitchRow(
             title = "Leer las respuestas en voz alta",
@@ -148,6 +161,8 @@ import com.jarvis.android.feature.JarvisUiState
                         },
                     )
                 }
+            }
+        }
 
         OutlinedTextField(
             value = ui.elevenLabsVoiceId,
@@ -183,8 +198,15 @@ import com.jarvis.android.feature.JarvisUiState
 
         HorizontalDivider()
 
+        Button(onClick = onClearChat) { Text("Borrar chat") }
 
+        HorizontalDivider()
+        Text("Info del motor nativo", style = MaterialTheme.typography.titleSmall)
+        Text(systemInfo, style = MaterialTheme.typography.bodySmall)
 
+        HorizontalDivider()
+        Text("Honestidad / límites", style = MaterialTheme.typography.titleSmall)
+        Text(
             "• Sin Modo Nube, la inferencia es 100% local (llama.cpp + GGUF).\n" +
                 "• Con Modo Nube, el texto de la consulta viaja al proveedor elegido. No se envían claves a otros proveedores.\n" +
                 "• La primera respuesta local puede tardar: cargar el modelo es pesado en CPU móvil.\n" +
@@ -193,6 +215,9 @@ import com.jarvis.android.feature.JarvisUiState
                 "• Las claves se guardan en las preferencias privadas de esta app. Para producción conviene usar Keystore.\n" +
                 "• El wake word es un scaffold: todavía no escucha en segundo plano.",
             style = MaterialTheme.typography.bodySmall,
+        )
+    }
+}
 
 @Composable
 private fun SwitchRow(
