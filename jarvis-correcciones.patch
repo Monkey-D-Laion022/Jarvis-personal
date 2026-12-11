@@ -1,0 +1,620 @@
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/AppContainer.kt b/app/src/main/kotlin/com/jarvis/android/core/AppContainer.kt
+index ad90760..7c4f163 100644
+--- a/app/src/main/kotlin/com/jarvis/android/core/AppContainer.kt
++++ b/app/src/main/kotlin/com/jarvis/android/core/AppContainer.kt
+@@ -3,9 +3,13 @@ package com.jarvis.android.core
+ import android.content.Context
+ import com.jarvis.android.core.agent.AgentRouter
+ import com.jarvis.android.core.agent.ToolRegistry
++import com.jarvis.android.core.ai.AiEngine
+ import com.jarvis.android.core.ai.LocalJarvis
+ import com.jarvis.android.core.ai.ModelRepository
++import com.jarvis.android.core.ai.UnavailableAiEngine
++import com.jarvis.android.core.command.CommandProcessor
+ import com.jarvis.android.core.data.ChatRepository
++import com.jarvis.android.core.data.JarvisDatabase
+ import com.jarvis.android.core.data.JarvisDb
+ import com.jarvis.android.core.data.MemoryRepository
+ import com.jarvis.android.core.settings.SettingsStore
+@@ -13,13 +17,25 @@ import com.jarvis.android.core.voice.VoiceController
+ 
+ class AppContainer(context: Context) {
+     private val appContext = context.applicationContext
++
+     val settings = SettingsStore(appContext)
++
++    // Base SQLite histórica: memorias y notas.
+     val db = JarvisDb(appContext)
+-    val chatRepository = ChatRepository(db)
+     val memoryRepository = MemoryRepository(db)
++
++    // Base Room: historial de chat.
++    val chatDatabase = JarvisDatabase.create(appContext)
++    val chatRepository = ChatRepository(chatDatabase.chatDao())
++
+     val modelRepository = ModelRepository(appContext)
+     val toolRegistry = ToolRegistry(appContext, memoryRepository)
+     val agentRouter = AgentRouter(toolRegistry)
+     val localJarvis = LocalJarvis(appContext, settings, modelRepository, memoryRepository, agentRouter)
++
++    // Núcleo conversacional determinista y motor de IA (aún no hay uno conectado).
++    val commandProcessor = CommandProcessor()
++    val aiEngine: AiEngine = UnavailableAiEngine
++
+     val voice = VoiceController(appContext)
+ }
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/ai/LocalJarvis.kt b/app/src/main/kotlin/com/jarvis/android/core/ai/LocalJarvis.kt
+index 75049e3..1067f99 100644
+--- a/app/src/main/kotlin/com/jarvis/android/core/ai/LocalJarvis.kt
++++ b/app/src/main/kotlin/com/jarvis/android/core/ai/LocalJarvis.kt
+@@ -3,6 +3,7 @@ package com.jarvis.android.core.ai
+ import android.content.Context
+ import com.jarvis.android.core.agent.AgentRouter
+ import com.jarvis.android.core.agent.ToolCallParser
++import com.jarvis.android.core.data.Author
+ import com.jarvis.android.core.data.ChatMessage
+ import com.jarvis.android.core.data.MemoryRepository
+ import com.jarvis.android.core.settings.SettingsStore
+@@ -106,8 +107,8 @@ class LocalJarvis(
+         val recent = history.takeLast(8)
+         val sb = StringBuilder()
+         for (m in recent) {
+-            val role = if (m.role == "user") "Usuario" else "Jarvis"
+-            sb.append(role).append(": ").append(m.content.trim()).append("\n")
++            val role = if (m.author == Author.USER) "Usuario" else "Jarvis"
++            sb.append(role).append(": ").append(m.text.trim()).append("\n")
+         }
+         sb.append("Usuario: ").append(userText.trim()).append("\nJarvis:")
+         return sb.toString()
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/data/ChatMessage.kt b/app/src/main/kotlin/com/jarvis/android/core/data/ChatMessage.kt
+index 78c1203..d3d8a54 100644
+--- a/app/src/main/kotlin/com/jarvis/android/core/data/ChatMessage.kt
++++ b/app/src/main/kotlin/com/jarvis/android/core/data/ChatMessage.kt
+@@ -1,11 +1,16 @@
+ package com.jarvis.android.core.data
+ 
++/** Quién escribió el mensaje. */
+ enum class Author { USER, ASSISTANT }
+ 
++/**
++ * Mensaje de chat que usa la capa de UI y de dominio.
++ * La persistencia se hace con [ChatMessageEntity] a través de Room.
++ */
+ data class ChatMessage(
+-    val id: Long,
++    val id: Long = 0L,
+     val author: Author,
+     val text: String,
+-    val createdAt: Long,
+-    val kind: String?,
++    val createdAt: Long = System.currentTimeMillis(),
++    val kind: String? = null,
+ )
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/data/ChatRepository.kt b/app/src/main/kotlin/com/jarvis/android/core/data/ChatRepository.kt
+index 251102f..bc4ce3b 100644
+--- a/app/src/main/kotlin/com/jarvis/android/core/data/ChatRepository.kt
++++ b/app/src/main/kotlin/com/jarvis/android/core/data/ChatRepository.kt
+@@ -1,49 +1,75 @@
+ package com.jarvis.android.core.data
+ 
+-import android.content.ContentValues
+-import kotlinx.coroutines.Dispatchers
+-import kotlinx.coroutines.withContext
+-
+-data class ChatMessage(val id: Long = 0, val role: String, val content: String, val createdAt: Long = System.currentTimeMillis())
+-
+-class ChatRepository(private val db: JarvisDb) {
+-    suspend fun listMessages(limit: Int = 200): List<ChatMessage> = withContext(Dispatchers.IO) {
+-        db.readableDatabase.rawQuery(
+-            "SELECT id, role, content, created_at FROM messages ORDER BY id ASC LIMIT ?",
+-            arrayOf(limit.toString())
+-        ).use { c ->
+-            val out = mutableListOf<ChatMessage>()
+-            while (c.moveToNext()) {
+-                out.add(ChatMessage(c.getLong(0), c.getString(1), c.getString(2), c.getLong(3)))
+-            }
+-            out
+-        }
+-    }
++import com.jarvis.android.core.ai.ChatTurn
++import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.flow.map
++import java.util.Locale
+ 
+-    suspend fun addMessage(role: String, content: String): ChatMessage = withContext(Dispatchers.IO) {
+-        val now = System.currentTimeMillis()
+-        val id = db.writableDatabase.insert("messages", null, ContentValues().apply {
+-            put("role", role)
+-            put("content", content)
+-            put("created_at", now)
+-        })
+-        ChatMessage(id, role, content, now)
+-    }
++/**
++ * Único punto de acceso al historial de chat.
++ *
++ * Usa Room ([ChatDao]) y traduce entre [ChatMessageEntity] (persistencia)
++ * y [ChatMessage] (dominio/UI). El reloj es inyectable para poder testear.
++ */
++class ChatRepository(
++    private val dao: ChatDao,
++    private val now: () -> Long = System::currentTimeMillis,
++) {
+ 
+-    suspend fun clear() = withContext(Dispatchers.IO) {
+-        db.writableDatabase.execSQL("DELETE FROM messages")
+-    }
++    /** Historial observable, en orden cronológico. */
++    fun observeMessages(): Flow<List<ChatMessage>> =
++        dao.observeAll().map { entities -> entities.map { it.toDomain() } }
++
++    /** Lectura puntual de los últimos [limit] mensajes, en orden cronológico. */
++    suspend fun listMessages(limit: Int = 200): List<ChatMessage> =
++        dao.latest(limit).reversed().map { it.toDomain() }
++
++    suspend fun addUserMessage(text: String): ChatMessage =
++        addMessage(Author.USER, text, kind = null)
+ 
+-    suspend fun recentForContext(limit: Int = 8): List<ChatMessage> = withContext(Dispatchers.IO) {
+-        db.readableDatabase.rawQuery(
+-            "SELECT id, role, content, created_at FROM messages ORDER BY id DESC LIMIT ?",
+-            arrayOf(limit.toString())
+-        ).use { c ->
+-            val out = mutableListOf<ChatMessage>()
+-            while (c.moveToNext()) {
+-                out.add(ChatMessage(c.getLong(0), c.getString(1), c.getString(2), c.getLong(3)))
+-            }
+-            out.reversed()
++    suspend fun addAssistantMessage(text: String, kind: String?): ChatMessage =
++        addMessage(Author.ASSISTANT, text, kind)
++
++    /** Contexto compacto para el motor de IA. */
++    suspend fun recentTurns(limit: Int = 10): List<ChatTurn> =
++        dao.latest(limit).reversed().map { entity ->
++            ChatTurn(
++                fromUser = entity.author.toAuthor() == Author.USER,
++                text = entity.text,
++            )
+         }
++
++    suspend fun clear() = dao.clear()
++
++    private suspend fun addMessage(author: Author, text: String, kind: String?): ChatMessage {
++        val createdAt = now()
++        val entity = ChatMessageEntity(
++            author = author.name,
++            text = text,
++            createdAt = createdAt,
++            kind = kind,
++        )
++        val id = dao.insert(entity)
++        return ChatMessage(
++            id = id,
++            author = author,
++            text = text,
++            createdAt = createdAt,
++            kind = kind,
++        )
+     }
++
++    private fun ChatMessageEntity.toDomain(): ChatMessage =
++        ChatMessage(
++            id = id,
++            author = author.toAuthor(),
++            text = text,
++            createdAt = createdAt,
++            kind = kind,
++        )
++
++    /** Un autor desconocido o corrupto no debe romper la lectura del historial. */
++    private fun String?.toAuthor(): Author =
++        runCatching { Author.valueOf(this.orEmpty().uppercase(Locale.ROOT)) }
++            .getOrDefault(Author.ASSISTANT)
+ }
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/data/JarvisDatabase.kt b/app/src/main/kotlin/com/jarvis/android/core/data/JarvisDatabase.kt
+index 279b367..0fe87aa 100644
+--- a/app/src/main/kotlin/com/jarvis/android/core/data/JarvisDatabase.kt
++++ b/app/src/main/kotlin/com/jarvis/android/core/data/JarvisDatabase.kt
+@@ -11,7 +11,8 @@ abstract class JarvisDatabase : RoomDatabase() {
+ 
+     companion object {
+         fun create(context: Context): JarvisDatabase =
+-            Room.databaseBuilder(context.applicationContext, JarvisDatabase::class.java, "jarvis.db")
++            // Nombre distinto de "jarvis.db": ese archivo lo administra JarvisDb (memorias/notas).
++            Room.databaseBuilder(context.applicationContext, JarvisDatabase::class.java, "jarvis_chat.db")
+                 .build()
+     }
+ }
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/settings/SettingsStore.kt b/app/src/main/kotlin/com/jarvis/android/core/settings/SettingsStore.kt
+index c8e1336..4d7d622 100644
+--- a/app/src/main/kotlin/com/jarvis/android/core/settings/SettingsStore.kt
++++ b/app/src/main/kotlin/com/jarvis/android/core/settings/SettingsStore.kt
+@@ -29,8 +29,14 @@ class SettingsStore(context: Context) {
+         get() = prefs.getBoolean(KEY_USE_LLM, true)
+         set(value) { prefs.edit().putBoolean(KEY_USE_LLM, value).apply() }
+ 
++    /** Cómo quiere el usuario que Jarvis lo llame (vacío = sin tratamiento). */
++    var addressAs: String
++        get() = prefs.getString(KEY_ADDRESS_AS, "").orEmpty()
++        set(value) { prefs.edit().putString(KEY_ADDRESS_AS, value).apply() }
++
+     companion object {
+         private const val KEY_MODEL = "selected_model_id"
++        private const val KEY_ADDRESS_AS = "address_as"
+         private const val KEY_SYSTEM_PROMPT = "system_prompt"
+         private const val KEY_TEMP = "temperature"
+         private const val KEY_MAX_TOKENS = "max_tokens"
+diff --git a/app/src/main/kotlin/com/jarvis/android/feature/JarvisViewModel.kt b/app/src/main/kotlin/com/jarvis/android/feature/JarvisViewModel.kt
+index daeba35..6af7fb3 100644
+--- a/app/src/main/kotlin/com/jarvis/android/feature/JarvisViewModel.kt
++++ b/app/src/main/kotlin/com/jarvis/android/feature/JarvisViewModel.kt
+@@ -8,7 +8,9 @@ import com.jarvis.android.JarvisApp
+ import com.jarvis.android.core.ai.DownloadState
+ import com.jarvis.android.core.ai.ModelCatalog
+ import com.jarvis.android.core.ai.ModelSpec
++import com.jarvis.android.core.data.Author
+ import com.jarvis.android.core.data.ChatMessage
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.StateFlow
+@@ -46,50 +48,84 @@ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+     val ui: StateFlow<JarvisUiState> = _ui.asStateFlow()
+ 
+     private var genJob: Job? = null
++    private var nextLocalId = -1L
+ 
+     init {
+         viewModelScope.launch {
+             val msgs = chatRepo.listMessages()
+             val greeting = if (msgs.isEmpty()) {
+-                listOf(chatRepo.addMessage("assistant", "Hola. Soy Jarvis (port local basado en OpenJarvis). Funciono en el teléfono: comandos, memoria y notas están disponibles sin modelo. Para chat inteligente, descargá un modelo GGUF en la pestaña Modelos."))
+-            } else msgs
++                listOf(
++                    chatRepo.addAssistantMessage(
++                        "Hola. Soy Jarvis (port local basado en OpenJarvis). Funciono en el teléfono: " +
++                            "comandos, memoria y notas están disponibles sin modelo. Para chat " +
++                            "inteligente, descargá un modelo GGUF en la pestaña Modelos.",
++                        kind = null,
++                    )
++                )
++            } else {
++                msgs
++            }
+             refreshModels()
+-            _ui.update { it.copy(messages = greeting, selectedModelId = settings.selectedModelId ?: ModelCatalog.recommended().id, useLlm = settings.useLlmForChat) }
++            _ui.update {
++                it.copy(
++                    messages = greeting,
++                    selectedModelId = settings.selectedModelId ?: ModelCatalog.recommended().id,
++                    useLlm = settings.useLlmForChat,
++                )
++            }
+             refreshMemory()
+         }
+     }
+ 
+-    fun onInput(v: String) { _ui.update { it.copy(input = v) } }
++    fun onInput(v: String) {
++        _ui.update { it.copy(input = v) }
++    }
+ 
+     fun send(text: String = _ui.value.input) {
+         val msg = text.trim()
+         if (msg.isBlank() || _ui.value.isGenerating) return
+         _ui.update { it.copy(input = "") }
+         genJob = viewModelScope.launch {
+-            val user = chatRepo.addMessage("user", msg)
+-            _ui.update { it.copy(messages = it.messages + user, isGenerating = true, status = "Pensando localmente…") }
+-            val assistant = chatRepo.addMessage("assistant", "")
+-            var content = ""
+-            _ui.update { it.copy(messages = it.messages + assistant) }
+             try {
+-                jarvis.generateReply(msg, _ui.value.messages.filter { it.id != assistant.id }).collect { piece ->
++                val user = chatRepo.addUserMessage(msg)
++                val history = _ui.value.messages + user
++                val assistant = ChatMessage(
++                    id = nextLocalId--,
++                    author = Author.ASSISTANT,
++                    text = "",
++                )
++                _ui.update {
++                    it.copy(
++                        messages = history + assistant,
++                        isGenerating = true,
++                        status = "Pensando localmente…",
++                    )
++                }
++
++                var content = ""
++                jarvis.generateReply(msg, history).collect { piece ->
+                     content += piece
+-                    val updated = assistant.copy(content = content)
+-                    _ui.update { st -> st.copy(messages = st.messages.map { if (it.id == assistant.id) updated else it }) }
++                    val updated = assistant.copy(text = content)
++                    _ui.update { st ->
++                        st.copy(messages = st.messages.map { if (it.id == assistant.id) updated else it })
++                    }
++                }
++
++                val finalText = content.trim().ifBlank { "(sin respuesta)" }
++                chatRepo.addAssistantMessage(finalText, kind = "AI")
++                val finalMessages = chatRepo.listMessages()
++                _ui.update {
++                    it.copy(messages = finalMessages, isGenerating = false, status = "Listo.")
+                 }
+-                // persist final
+-                chatRepo.clear()
+-                _ui.value.messages.forEach { m -> if (m.id != assistant.id) chatRepo.addMessage(m.role, m.content) }
+-                chatRepo.addMessage("assistant", content.trim().ifBlank { "(sin respuesta)" })
+-                val final = chatRepo.listMessages()
+-                _ui.update { it.copy(messages = final, isGenerating = false, status = "Listo.") }
+                 if (settings.voiceEnabled) voice.speak(content)
++            } catch (c: CancellationException) {
++                throw c
+             } catch (t: Throwable) {
+                 val err = "Error: ${t.message ?: "falló la generación"}"
+-                chatRepo.clear()
+-                _ui.value.messages.forEach { m -> if (m.id != assistant.id) chatRepo.addMessage(m.role, m.content) }
+-                chatRepo.addMessage("assistant", err)
+-                _ui.update { it.copy(messages = chatRepo.listMessages(), isGenerating = false, status = err) }
++                chatRepo.addAssistantMessage(err, kind = "ERROR")
++                _ui.update {
++                    it.copy(messages = chatRepo.listMessages(), isGenerating = false, status = err)
++                }
+             }
+         }
+     }
+@@ -103,14 +139,19 @@ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+         viewModelScope.launch {
+             chatRepo.clear()
+             jarvis.unload()
+-            val greeting = chatRepo.addMessage("assistant", "Chat limpio. Jarvis listo.")
++            val greeting = chatRepo.addAssistantMessage("Chat limpio. Jarvis listo.", kind = null)
+             _ui.update { it.copy(messages = listOf(greeting), status = "Chat borrado.") }
+         }
+     }
+ 
+     fun selectModel(id: String) {
+         settings.selectedModelId = id
+-        _ui.update { it.copy(selectedModelId = id, status = "Modelo seleccionado: ${ModelCatalog.byId(id)?.displayName ?: id}") }
++        _ui.update {
++            it.copy(
++                selectedModelId = id,
++                status = "Modelo seleccionado: ${ModelCatalog.byId(id)?.displayName ?: id}",
++            )
++        }
+     }
+ 
+     fun downloadModel(spec: ModelSpec) {
+@@ -122,7 +163,13 @@ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+                 if (st.done) {
+                     settings.selectedModelId = spec.id
+                     refreshModels()
+-                    _ui.update { it.copy(isDownloading = false, status = "Modelo descargado: ${spec.displayName}", selectedModelId = spec.id) }
++                    _ui.update {
++                        it.copy(
++                            isDownloading = false,
++                            status = "Modelo descargado: ${spec.displayName}",
++                            selectedModelId = spec.id,
++                        )
++                    }
+                 } else if (st.error != null) {
+                     _ui.update { it.copy(isDownloading = false, status = "Descarga falló: ${st.error}") }
+                 }
+@@ -133,15 +180,20 @@ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+     fun importModel(uri: Uri, spec: ModelSpec) {
+         viewModelScope.launch {
+             runCatching {
+-                val input = getApplication<Application>().contentResolver.openInputStream(uri) ?: error("No se pudo abrir el archivo")
++                val input = getApplication<Application>().contentResolver.openInputStream(uri)
++                    ?: error("No se pudo abrir el archivo")
+                 val tmp = File(getApplication<Application>().cacheDir, "import.gguf")
+                 input.use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
+                 modelRepo.importModel(tmp, spec)
+                 tmp.delete()
+                 settings.selectedModelId = spec.id
+                 refreshModels()
+-                _ui.update { it.copy(selectedModelId = spec.id, status = "Modelo importado: ${spec.displayName}") }
+-            }.onFailure { e -> _ui.update { it.copy(status = "No se pudo importar: ${e.message}") } }
++                _ui.update {
++                    it.copy(selectedModelId = spec.id, status = "Modelo importado: ${spec.displayName}")
++                }
++            }.onFailure { e ->
++                _ui.update { it.copy(status = "No se pudo importar: ${e.message}") }
++            }
+         }
+     }
+ 
+@@ -153,7 +205,12 @@ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+                 jarvis.unload()
+             }
+             refreshModels()
+-            _ui.update { it.copy(status = "Modelo eliminado: ${spec.displayName}", selectedModelId = settings.selectedModelId) }
++            _ui.update {
++                it.copy(
++                    status = "Modelo eliminado: ${spec.displayName}",
++                    selectedModelId = settings.selectedModelId,
++                )
++            }
+         }
+     }
+ 
+@@ -161,7 +218,14 @@ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+         viewModelScope.launch {
+             _ui.update { it.copy(status = "Cargando modelo en memoria…") }
+             val r = jarvis.ensureModelLoaded()
+-            _ui.update { it.copy(status = r.fold({ "Modelo cargado: ${it.displayName}" }, { it.message ?: "No se pudo cargar" })) }
++            _ui.update {
++                it.copy(
++                    status = r.fold(
++                        { "Modelo cargado: ${it.displayName}" },
++                        { it.message ?: "No se pudo cargar" },
++                    )
++                )
++            }
+         }
+     }
+ 
+@@ -177,29 +241,48 @@ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+ 
+     fun refreshMemory() {
+         viewModelScope.launch {
+-            _ui.update { it.copy(memories = memoryRepo.recentMemories(30), notes = memoryRepo.recentNotes(30)) }
++            _ui.update {
++                it.copy(
++                    memories = memoryRepo.recentMemories(30),
++                    notes = memoryRepo.recentNotes(30),
++                )
++            }
+         }
+     }
+ 
+     fun saveNote(text: String) {
+         val t = text.trim()
+         if (t.isBlank()) return
+-        viewModelScope.launch { memoryRepo.saveNote(t); refreshMemory(); _ui.update { it.copy(status = "Nota guardada.") } }
++        viewModelScope.launch {
++            memoryRepo.saveNote(t)
++            refreshMemory()
++            _ui.update { it.copy(status = "Nota guardada.") }
++        }
+     }
+ 
+     fun saveMemory(text: String) {
+         val t = text.trim()
+         if (t.isBlank()) return
+-        viewModelScope.launch { memoryRepo.saveMemory(t); refreshMemory(); _ui.update { it.copy(status = "Memoria guardada.") } }
++        viewModelScope.launch {
++            memoryRepo.saveMemory(t)
++            refreshMemory()
++            _ui.update { it.copy(status = "Memoria guardada.") }
++        }
+     }
+ 
+-    fun toggleUseLlm(v: Boolean) { settings.useLlmForChat = v; _ui.update { it.copy(useLlm = v) } }
++    fun toggleUseLlm(v: Boolean) {
++        settings.useLlmForChat = v
++        _ui.update { it.copy(useLlm = v) }
++    }
+ 
+     fun startListening() {
+         voice.startListening(
+-            onResult = { text -> _ui.update { it.copy(listening = false, input = text) }; send(text) },
++            onResult = { text ->
++                _ui.update { it.copy(listening = false, input = text) }
++                send(text)
++            },
+             onError = { err -> _ui.update { it.copy(listening = false, status = err) } },
+-            onListening = { listening -> _ui.update { it.copy(listening = listening) } }
++            onListening = { listening -> _ui.update { it.copy(listening = listening) } },
+         )
+     }
+ 
+diff --git a/app/src/main/kotlin/com/jarvis/android/feature/chat/ChatScreen.kt b/app/src/main/kotlin/com/jarvis/android/feature/chat/ChatScreen.kt
+index adcc4f1..41dee2f 100644
+--- a/app/src/main/kotlin/com/jarvis/android/feature/chat/ChatScreen.kt
++++ b/app/src/main/kotlin/com/jarvis/android/feature/chat/ChatScreen.kt
+@@ -16,6 +16,7 @@ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.unit.dp
++import com.jarvis.android.core.data.Author
+ import com.jarvis.android.core.data.ChatMessage
+ 
+ @Composable
+@@ -31,44 +32,80 @@ fun ChatScreen(
+     onMic: () -> Unit,
+ ) {
+     val listState = rememberLazyListState()
+-    LaunchedEffect(messages.size, messages.lastOrNull()?.content) {
++    LaunchedEffect(messages.size, messages.lastOrNull()?.text) {
+         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+     }
+     Column(Modifier.fillMaxSize()) {
+-        Text(status, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+-        LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+-            items(messages, key = { it.id.toString() + it.role + it.content.hashCode() }) { msg ->
+-                val isUser = msg.role == "user"
+-                Row(Modifier.fillMaxWidth(), horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start) {
++        Text(
++            status,
++            style = MaterialTheme.typography.labelSmall,
++            color = MaterialTheme.colorScheme.primary,
++            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
++        )
++        LazyColumn(
++            state = listState,
++            modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp),
++            verticalArrangement = Arrangement.spacedBy(8.dp),
++        ) {
++            items(
++                messages,
++                key = { it.id.toString() + it.author.name + it.text.hashCode() },
++            ) { msg ->
++                val isUser = msg.author == Author.USER
++                Row(
++                    Modifier.fillMaxWidth(),
++                    horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
++                ) {
+                     Surface(
+-                        color = if (isUser) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
++                        color = if (isUser) {
++                            MaterialTheme.colorScheme.primary
++                        } else {
++                            MaterialTheme.colorScheme.surface
++                        },
+                         shape = RoundedCornerShape(16.dp),
+                         tonalElevation = 2.dp,
+-                        modifier = Modifier.widthIn(max = 320.dp)
++                        modifier = Modifier.widthIn(max = 320.dp),
+                     ) {
+                         Text(
+-                            msg.content.ifBlank { if (isGenerating && !isUser) "…" else "" },
++                            msg.text.ifBlank { if (isGenerating && !isUser) "…" else "" },
+                             modifier = Modifier.padding(12.dp),
+-                            color = if (isUser) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
++                            color = if (isUser) {
++                                MaterialTheme.colorScheme.onPrimary
++                            } else {
++                                MaterialTheme.colorScheme.onSurface
++                            },
+                         )
+                     }
+                 }
+             }
+         }
+-        Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
++        Row(
++            Modifier.fillMaxWidth().padding(8.dp),
++            verticalAlignment = Alignment.CenterVertically,
++        ) {
+             OutlinedTextField(
+                 value = input,
+                 onValueChange = onInput,
+                 modifier = Modifier.weight(1f),
+                 placeholder = { Text("Escribí un mensaje…") },
+-                maxLines = 4
++                maxLines = 4,
+             )
+             Spacer(Modifier.width(6.dp))
+             IconButton(onClick = onMic, enabled = !isGenerating) {
+-                Icon(Icons.Filled.Mic, contentDescription = "Voz", tint = if (listening) Color(0xFFEF4444) else MaterialTheme.colorScheme.primary)
++                Icon(
++                    Icons.Filled.Mic,
++                    contentDescription = "Voz",
++                    tint = if (listening) {
++                        Color(0xFFEF4444)
++                    } else {
++                        MaterialTheme.colorScheme.primary
++                    },
++                )
+             }
+             if (isGenerating) {
+-                IconButton(onClick = onStop) { Icon(Icons.Filled.Stop, contentDescription = "Detener") }
++                IconButton(onClick = onStop) {
++                    Icon(Icons.Filled.Stop, contentDescription = "Detener")
++                }
+             } else {
+                 IconButton(onClick = onSend, enabled = input.isNotBlank()) {
+                     Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Enviar")

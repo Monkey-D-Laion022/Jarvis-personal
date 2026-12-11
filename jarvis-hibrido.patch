@@ -1,0 +1,2286 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 4afc5ac..9789f17 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -71,6 +71,12 @@ dependencies {
+     implementation(libs.androidx.compose.material.icons.extended)
+     implementation(libs.kotlinx.coroutines.android)
+ 
++    // Cliente HTTP para nube (OpenAI-compatible) y voz (ElevenLabs)
++    implementation(libs.retrofit)
++    implementation(libs.retrofit.converter.gson)
++    implementation(libs.okhttp)
++    implementation(libs.gson)
++
+     // Dependencias de Room
+     implementation("androidx.room:room-runtime:2.6.1")
+     implementation("androidx.room:room-ktx:2.6.1")
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 87a9685..fa9ede8 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -23,6 +23,12 @@
+                 <category android:name="android.intent.category.LAUNCHER" />
+             </intent-filter>
+         </activity>
++
++        <!-- Scaffold sin detección real todavía. Ver WakeWordService.kt. -->
++        <service
++            android:name=".core.voice.WakeWordService"
++            android:exported="false"
++            android:stopWithTask="true" />
+     </application>
+ 
+ </manifest>
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/AppContainer.kt b/app/src/main/kotlin/com/jarvis/android/core/AppContainer.kt
+index 68f3657..9a60ad6 100644
+--- a/app/src/main/kotlin/com/jarvis/android/core/AppContainer.kt
++++ b/app/src/main/kotlin/com/jarvis/android/core/AppContainer.kt
+@@ -4,15 +4,17 @@ import android.content.Context
+ import com.jarvis.android.core.agent.AgentRouter
+ import com.jarvis.android.core.agent.ToolRegistry
+ import com.jarvis.android.core.ai.AiEngine
++import com.jarvis.android.core.ai.AiRouter
++import com.jarvis.android.core.ai.CloudAiEngine
+ import com.jarvis.android.core.ai.LocalJarvis
+ import com.jarvis.android.core.ai.ModelRepository
+-import com.jarvis.android.core.ai.UnavailableAiEngine
+ import com.jarvis.android.core.command.CommandProcessor
+ import com.jarvis.android.core.data.ChatRepository
+ import com.jarvis.android.core.data.JarvisDatabase
+ import com.jarvis.android.core.data.JarvisDb
+ import com.jarvis.android.core.data.MemoryRepository
+ import com.jarvis.android.core.settings.SettingsStore
++import com.jarvis.android.core.voice.CloudVoiceEngine
+ import com.jarvis.android.core.voice.VoiceController
+ 
+ class AppContainer(context: Context) {
+@@ -32,7 +34,18 @@ class AppContainer(context: Context) {
+     val localJarvis = LocalJarvis(appContext, settings, modelRepository, memoryRepository, agentRouter)
+ 
+     val commandProcessor = CommandProcessor()
+-    val aiEngine: AiEngine = UnavailableAiEngine
++    val cloudAiEngine = CloudAiEngine(settings)
++    val aiRouter = AiRouter(
++        settings = settings,
++        commandProcessor = commandProcessor,
++        agentRouter = agentRouter,
++        localJarvis = localJarvis,
++        cloudAiEngine = cloudAiEngine,
++    )
++
++    /** Adaptador para pantallas antiguas que solo conocen [AiEngine]. */
++    val aiEngine: AiEngine = cloudAiEngine
+ 
+     val voice = VoiceController(appContext)
++    val cloudVoiceEngine = CloudVoiceEngine(appContext, settings, voice)
+ }
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/agent/AgentRouter.kt b/app/src/main/kotlin/com/jarvis/android/core/agent/AgentRouter.kt
+index fb8f826..5082500 100644
+--- a/app/src/main/kotlin/com/jarvis/android/core/agent/AgentRouter.kt
++++ b/app/src/main/kotlin/com/jarvis/android/core/agent/AgentRouter.kt
+@@ -9,6 +9,8 @@ class AgentRouter(private val tools: ToolRegistry) {
+             Regex("""\b(fecha|qué día|que dia|día es|dia es)\b""").containsMatchIn(t) -> tools.execute(ToolCall("get_date", emptyMap()))
+             Regex("""\b(dispositivo|tel[eé]fono|modelo|android|sistema)\b""").containsMatchIn(t) && Regex("""\b(info|informaci[oó]n|qué|que|cual|cuál|mi)\b""").containsMatchIn(t) ->
+                 tools.execute(ToolCall("get_device_info", emptyMap()))
++            Regex("""\b(bater[ií]a|nivel de carga|carga)\b""").containsMatchIn(t) ->
++                tools.execute(ToolCall("get_battery", emptyMap()))
+             t.startsWith("calcula ") || t.startsWith("calculá ") -> tools.execute(ToolCall("calculator", mapOf("expression" to text.substringAfter(' ').trim())))
+             t.startsWith("recorda ") || t.startsWith("recordá ") || t.startsWith("recuerda ") -> tools.execute(ToolCall("memory_save", mapOf("text" to text.substringAfter(' ').trim())))
+             t.startsWith("busca en memoria ") -> tools.execute(ToolCall("memory_search", mapOf("query" to text.substringAfter("busca en memoria ").trim())))
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/agent/ToolRegistry.kt b/app/src/main/kotlin/com/jarvis/android/core/agent/ToolRegistry.kt
+index 8ea0686..97dd723 100644
+--- a/app/src/main/kotlin/com/jarvis/android/core/agent/ToolRegistry.kt
++++ b/app/src/main/kotlin/com/jarvis/android/core/agent/ToolRegistry.kt
+@@ -1,7 +1,10 @@
+ package com.jarvis.android.core.agent
+ 
+ import android.content.Context
++import android.os.BatteryManager
+ import android.os.Build
++import com.jarvis.android.core.calc.CalcError
++import com.jarvis.android.core.calc.CalcResult
+ import com.jarvis.android.core.calc.Calculator
+ import com.jarvis.android.core.data.MemoryRepository
+ import java.text.SimpleDateFormat
+@@ -25,13 +28,25 @@ class ToolRegistry(
+             "get_device_info" -> {
+                 "Dispositivo: ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}) | ABI: ${Build.SUPPORTED_ABIS.firstOrNull() ?: "?"}"
+             }
++            "get_battery" -> {
++                val manager = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
++                val level = manager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
++                if (level < 0) {
++                    "No pude leer el nivel de batería en este dispositivo."
++                } else {
++                    val charging = manager?.isCharging == true
++                    "Batería: $level% (${if (charging) "cargando" else "descargando"})."
++                }
++            }
+             "calculator" -> {
+                 val expr = call.args["expression"] ?: call.args["input"] ?: ""
+                 try {
+-                    val result = Calculator.evaluate(expr)
+-                    "Resultado: $result"
++                    when (val result = Calculator.evaluate(expr)) {
++                        is CalcResult.Success -> "Resultado: ${result.format()}"
++                        is CalcResult.Failure -> "No pude calcular: ${result.error.name}"
++                    }
+                 } catch (t: Throwable) {
+-                    "No pude calcular: ${t.message ?: "expresión inválida"}"
++                    "No pude calcular: ${t.message ?: CalcError.SYNTAX.name}"
+                 }
+             }
+             "memory_save" -> {
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/ai/AiRouter.kt b/app/src/main/kotlin/com/jarvis/android/core/ai/AiRouter.kt
+new file mode 100644
+index 0000000..3d945f8
+--- /dev/null
++++ b/app/src/main/kotlin/com/jarvis/android/core/ai/AiRouter.kt
+@@ -0,0 +1,312 @@
++package com.jarvis.android.core.ai
++
++import com.jarvis.android.core.agent.AgentRouter
++import com.jarvis.android.core.command.CommandProcessor
++import com.jarvis.android.core.command.Effect
++import com.jarvis.android.core.command.PendingAction
++import com.jarvis.android.core.command.ReplyKind
++import com.jarvis.android.core.data.Author
++import com.jarvis.android.core.data.ChatMessage
++import com.jarvis.android.core.persona.Persona
++import com.jarvis.android.core.settings.SettingsStore
++import kotlinx.coroutines.flow.collect
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withTimeoutOrNull
++
++/** De dónde salió la respuesta, para mostrarlo en el chat. */
++enum class AiSource(val label: String) {
++    DEVICE_COMMAND("Dispositivo"),
++    DEVICE_MODEL("Dispositivo"),
++    CLOUD("Nube"),
++    ERROR("Error"),
++}
++
++data class AiRouteResult(
++    val text: String,
++    val source: AiSource,
++    /** Se persiste en `ChatMessage.kind` para poder mostrar el badge al reabrir la app. */
++    val kind: String,
++    val provider: String? = null,
++    val effect: Effect? = null,
++) {
++    companion object {
++        fun error(message: String): AiRouteResult = AiRouteResult(
++            text = message,
++            source = AiSource.ERROR,
++            kind = "ERROR",
++        )
++    }
++}
++
++/**
++ * Enrutador híbrido de Jarvis.
++ *
++ * Prioridades:
++ *  1. Comandos/herramientas locales (hora, fecha, batería, calculadora, notas, memoria).
++ *  2. Si el usuario activó "Modo Nube" o la consulta es compleja: nube primero.
++ *  3. Si el modelo local está cargado y la consulta es simple: dispositivo primero.
++ *  4. Si el local falla, tarda demasiado o devuelve una respuesta inválida: nube.
++ *  5. Si la nube falla: se intenta cargar/ejecutar el local como último recurso.
++ *
++ * Nunca inventa acciones: los límites del dispositivo se responden localmente
++ * cuando no hay ningún motor de IA disponible.
++ */
++class AiRouter(
++    private val settings: SettingsStore,
++    private val commandProcessor: CommandProcessor,
++    private val agentRouter: AgentRouter,
++    private val localJarvis: LocalJarvis,
++    private val cloudAiEngine: CloudAiEngine,
++) {
++    private val mutex = Mutex()
++    private var pending: PendingAction? = null
++
++    suspend fun route(
++        prompt: String,
++        history: List<ChatMessage>,
++        onLocalDelta: suspend (String) -> Unit = {},
++    ): AiRouteResult = mutex.withLock {
++        val input = prompt.trim()
++        if (input.isBlank()) {
++            return@withLock AiRouteResult.error("Decime algo y te ayudo.")
++        }
++
++        // 1. Comandos conversacionales deterministas (hora, calculadora, borrar historial…).
++        val command = commandProcessor.process(
++            rawInput = input,
++            persona = Persona(addressAs = settings.addressAs),
++            pending = pending,
++        )
++        pending = command.pending
++
++        var limitationFallback: AiRouteResult? = null
++        when (command.kind) {
++            ReplyKind.UNKNOWN -> Unit
++            ReplyKind.LIMITATION -> {
++                // "No puedo controlar luces" etc. Se usa como último recurso si la
++                // nube o el modelo local tampoco pueden responder.
++                limitationFallback = AiRouteResult(
++                    text = command.text,
++                    source = AiSource.DEVICE_COMMAND,
++                    kind = "LOCAL_LIMITATION",
++                )
++            }
++            else -> return@withLock AiRouteResult(
++                text = command.text,
++                source = AiSource.DEVICE_COMMAND,
++                kind = "LOCAL_COMMAND",
++                effect = command.effect,
++            )
++        }
++
++        // 2. Herramientas locales del dispositivo: batería, notas, memoria, etc.
++        agentRouter.tryHandleLocally(input)?.let { toolResult ->
++            return@withLock AiRouteResult(
++                text = toolResult,
++                source = AiSource.DEVICE_COMMAND,
++                kind = "LOCAL_COMMAND",
++            )
++        }
++
++        val cloudConfigured = cloudAiEngine.configuredProviders().isNotEmpty()
++        val cloudPreferred = settings.useCloudMode || isComplexQuery(input)
++        val localLoaded = settings.useLlmForChat && localJarvis.isModelLoaded()
++
++        var cloudTried = false
++        var localTried = false
++        var lastCloudError: String? = null
++
++        // 3. Nube primero si el usuario la eligió o la consulta es compleja.
++        if (cloudPreferred) {
++            if (cloudConfigured) {
++                cloudTried = true
++                when (val cloud = tryCloud(input, history)) {
++                    is CloudAiResult.Success -> return@withLock fromCloud(cloud)
++                    is CloudAiResult.Failure -> lastCloudError = cloud.message
++                    is CloudAiResult.NotConfigured -> lastCloudError = cloud.message
++                }
++            } else {
++                lastCloudError = "No hay API Keys de nube configuradas."
++            }
++        }
++
++        // 4. Local si ya está cargado y el usuario permite LLM.
++        if (!localTried && localLoaded) {
++            localTried = true
++            val local = tryLocal(input, history, onLocalDelta)
++            if (local != null) {
++                return@withLock AiRouteResult(
++                    text = local,
++                    source = AiSource.DEVICE_MODEL,
++                    kind = "AI_LOCAL",
++                )
++            }
++        }
++
++        // 5. Si todavía no se probó la nube, se prueba ahora.
++        if (!cloudTried && cloudConfigured) {
++            cloudTried = true
++            when (val cloud = tryCloud(input, history)) {
++                is CloudAiResult.Success -> return@withLock fromCloud(cloud)
++                is CloudAiResult.Failure -> lastCloudError = cloud.message
++                is CloudAiResult.NotConfigured -> lastCloudError = cloud.message
++            }
++        }
++
++        // 6. Último recurso: cargar el modelo local aunque no estuviera en memoria.
++        if (!localTried && settings.useLlmForChat) {
++            localTried = true
++            val local = tryLocal(input, history, onLocalDelta)
++            if (local != null) {
++                return@withLock AiRouteResult(
++                    text = local,
++                    source = AiSource.DEVICE_MODEL,
++                    kind = "AI_LOCAL",
++                )
++            }
++        }
++
++        // 7. Si era una consulta con límite local ("luces", "calendario"), esa
++        //    respuesta honesta es mejor que un error genérico.
++        limitationFallback?.let { return@withLock it }
++
++        val detail = lastCloudError?.takeIf { it.isNotBlank() }
++            ?.let { " Detalle: $it" }
++            .orEmpty()
++        return@withLock AiRouteResult.error(
++            "No pude responder. Configurá una API Key en Ajustes para el Modo Nube, " +
++                "activá el modelo LLM o descargá un modelo local en la pestaña Modelos.$detail",
++        )
++    }
++
++    /** Limpia confirmaciones pendientes al borrar el historial. */
++    fun resetPending() {
++        pending = null
++    }
++
++    fun isCloudConfigured(): Boolean = cloudAiEngine.configuredProviders().isNotEmpty()
++
++    fun configuredCloudProviders(): List<String> = cloudAiEngine.configuredProviderNames()
++
++    private suspend fun tryLocal(
++        prompt: String,
++        history: List<ChatMessage>,
++        onDelta: suspend (String) -> Unit,
++    ): String? {
++        if (!settings.useLlmForChat) return null
++
++        // La carga del GGUF tiene su propio presupuesto; la generación, otro.
++        if (!localJarvis.isModelLoaded()) {
++            val loaded = withTimeoutOrNull(settings.localModelLoadTimeoutMs) {
++                localJarvis.ensureModelLoaded().isSuccess
++            } ?: false
++            if (!loaded) return null
++        }
++
++        val builder = StringBuilder()
++        var failureDetected = false
++        var firstPiece = true
++
++        val completed = withTimeoutOrNull(settings.localTimeoutMs) {
++            localJarvis.generateReply(prompt, historyWithoutCurrent(prompt, history)).collect { piece ->
++                builder.append(piece)
++                if (firstPiece) {
++                    firstPiece = false
++                    failureDetected = looksLikeLocalFailureStart(piece)
++                }
++                if (!failureDetected) onDelta(piece)
++            }
++            true
++        } ?: false
++
++        if (!completed) return null
++
++        val text = builder.toString().trim()
++        return text.takeIf { it.isNotBlank() && !looksLikeLocalFailure(it) }
++    }
++
++    private suspend fun tryCloud(prompt: String, history: List<ChatMessage>): CloudAiResult {
++        val turns = historyWithoutCurrent(prompt, history).map { message ->
++            ChatTurn(
++                fromUser = message.author == Author.USER,
++                text = message.text,
++            )
++        }
++        return withTimeoutOrNull(settings.cloudTimeoutMs) {
++            cloudAiEngine.generateWithProvider(prompt, turns)
++        } ?: CloudAiResult.Failure("timeout total de la nube")
++    }
++
++    private fun fromCloud(cloud: CloudAiResult.Success): AiRouteResult = AiRouteResult(
++        text = cloud.text,
++        source = AiSource.CLOUD,
++        kind = "AI_CLOUD:${cloud.provider}",
++        provider = cloud.provider,
++    )
++
++    /** Evita que el mensaje actual se duplique en el prompt local. */
++    private fun historyWithoutCurrent(
++        prompt: String,
++        history: List<ChatMessage>,
++    ): List<ChatMessage> {
++        val last = history.lastOrNull() ?: return emptyList()
++        return if (last.author == Author.USER && last.text.trim() == prompt.trim()) {
++            history.dropLast(1)
++        } else {
++            history
++        }
++    }
++
++    private fun isComplexQuery(text: String): Boolean {
++        val lower = text.lowercase()
++        if (lower.length > 160) return true
++        return COMPLEX_KEYWORDS.any { lower.contains(it) }
++    }
++
++    /**
++     * LocalJarvis emite mensajes de error como texto en vez de lanzar excepción.
++     * Se detectan para poder hacer fallback a la nube.
++     */
++    private fun looksLikeLocalFailure(text: String): Boolean =
++        failurePrefixes.any { text.startsWith(it) }
++
++    private fun looksLikeLocalFailureStart(text: String): Boolean =
++        failurePrefixes.any { text.startsWith(it) }
++
++    private companion object {
++        val failurePrefixes = listOf(
++            "No hay modelo",
++            "No se pudo cargar",
++            "No pude cargar",
++            "Modo local activo",
++            "Error:",
++        )
++
++        val COMPLEX_KEYWORDS = listOf(
++            "explica",
++            "explícame",
++            "explícame",
++            "analiza",
++            "compara",
++            "razona",
++            "por qué",
++            "porque",
++            "cómo funciona",
++            "como funciona",
++            "escribe",
++            "redacta",
++            "resume",
++            "resumen",
++            "traduce",
++            "código",
++            "codigo",
++            "plan",
++            "estrategia",
++            "historia",
++            "filosofía",
++            "filosofia",
++            "consecuencias",
++        )
++    }
++}
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/ai/CloudAiEngine.kt b/app/src/main/kotlin/com/jarvis/android/core/ai/CloudAiEngine.kt
+new file mode 100644
+index 0000000..f60b1b4
+--- /dev/null
++++ b/app/src/main/kotlin/com/jarvis/android/core/ai/CloudAiEngine.kt
+@@ -0,0 +1,276 @@
++package com.jarvis.android.core.ai
++
++import com.google.gson.annotations.SerializedName
++import com.jarvis.android.core.settings.CloudKey
++import com.jarvis.android.core.settings.SettingsStore
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeoutOrNull
++import okhttp3.OkHttpClient
++import retrofit2.Response
++import retrofit2.Retrofit
++import retrofit2.converter.gson.GsonConverterFactory
++import retrofit2.http.Body
++import retrofit2.http.Header
++import retrofit2.http.HeaderMap
++import retrofit2.http.POST
++import retrofit2.http.Url
++import java.util.concurrent.TimeUnit
++
++/**
++ * Proveedor OpenAI-compatible. Todos usan el mismo contrato HTTP:
++ * `POST /chat/completions` con `Authorization: Bearer <key>`.
++ */
++data class CloudProvider(
++    val id: String,
++    val displayName: String,
++    val endpoint: String,
++    val model: String,
++    val apiKey: String,
++    val extraHeaders: Map<String, String> = emptyMap(),
++)
++
++sealed interface CloudAiResult {
++    data class Success(val text: String, val provider: String) : CloudAiResult
++    data class Failure(val message: String) : CloudAiResult
++    data class NotConfigured(val message: String) : CloudAiResult
++}
++
++private data class OpenAiMessage(
++    val role: String,
++    val content: String,
++)
++
++private data class OpenAiChatRequest(
++    val model: String,
++    val messages: List<OpenAiMessage>,
++    val temperature: Double,
++    @SerializedName("max_tokens") val maxTokens: Int,
++)
++
++private data class OpenAiChoice(
++    val message: OpenAiMessage?,
++)
++
++private data class OpenAiChatResponse(
++    val choices: List<OpenAiChoice>?,
++)
++
++private interface OpenAiCompatibleApi {
++    @POST
++    suspend fun chatCompletion(
++        @Url url: String,
++        @Header("Authorization") authorization: String,
++        @HeaderMap extraHeaders: Map<String, String>,
++        @Body body: OpenAiChatRequest,
++    ): Response<OpenAiChatResponse>
++}
++
++/**
++ * Motor de nube con cadena de fallback gratuita.
++ *
++ * Orden:
++ *  1. OpenRouter (modelos `:free`)
++ *  2. Groq
++ *  3. Hugging Face (Inference Providers, API OpenAI-compatible)
++ *  4. Kimi / Moonshot
++ *  5. GLM / Zhipu
++ *
++ * Ante HTTP 429 (rate limit), 402 (sin saldo), 401/403 (key inválida), 5xx,
++ * timeout, respuesta vacía o error de red, se salta automáticamente al siguiente.
++ *
++ * Seguridad: las claves viven en SharedPreferences privadas de la app. Para una
++ * build de producción conviene moverlas a EncryptedSharedPreferences / Keystore.
++ */
++class CloudAiEngine(
++    private val settings: SettingsStore,
++    private val client: OkHttpClient = defaultClient(),
++) : AiEngine {
++
++    override val id: String = "cloud"
++
++    private val api: OpenAiCompatibleApi = Retrofit.Builder()
++        .baseUrl("https://example.invalid/")
++        .client(client)
++        .addConverterFactory(GsonConverterFactory.create())
++        .build()
++        .create(OpenAiCompatibleApi::class.java)
++
++    /** Proveedores que tienen una API Key configurada, en orden de prioridad. */
++    fun configuredProviders(): List<CloudProvider> = providerCatalog().filter { it.apiKey.isNotBlank() }
++
++    /** Nombres legibles de los proveedores listos para usar. */
++    fun configuredProviderNames(): List<String> = configuredProviders().map { it.displayName }
++
++    /**
++     * Devuelve también qué proveedor respondió, para mostrar "Nube · OpenRouter"
++     * en la burbuja del chat.
++     */
++    suspend fun generateWithProvider(
++        prompt: String,
++        history: List<ChatTurn>,
++    ): CloudAiResult = withContext(Dispatchers.IO) {
++        val providers = configuredProviders()
++        if (providers.isEmpty()) {
++            return@withContext CloudAiResult.NotConfigured(
++                "Modo Nube activo, pero no hay API Keys configuradas en Ajustes.",
++            )
++        }
++
++        val errors = mutableListOf<String>()
++        for (provider in providers) {
++            when (val result = callProvider(provider, prompt, history)) {
++                is CloudAiResult.Success -> return@withContext result
++                is CloudAiResult.Failure -> errors += "${provider.displayName}: ${result.message}"
++                is CloudAiResult.NotConfigured -> errors += "${provider.displayName}: ${result.message}"
++            }
++        }
++
++        CloudAiResult.Failure(
++            "Todos los proveedores de la nube fallaron. " +
++                errors.joinToString(" | ").take(700),
++        )
++    }
++
++    override suspend fun generate(prompt: String, history: List<ChatTurn>): AiResult =
++        when (val result = generateWithProvider(prompt, history)) {
++            is CloudAiResult.Success -> AiResult.Success(result.text)
++            is CloudAiResult.Failure -> AiResult.Failure(result.message)
++            is CloudAiResult.NotConfigured -> AiResult.Unavailable(result.message)
++        }
++
++    private suspend fun callProvider(
++        provider: CloudProvider,
++        prompt: String,
++        history: List<ChatTurn>,
++    ): CloudAiResult {
++        return try {
++            val request = OpenAiChatRequest(
++                model = provider.model,
++                messages = buildMessages(prompt, history),
++                temperature = settings.temperature.toDouble(),
++                maxTokens = settings.maxTokens.coerceIn(64, 2048),
++            )
++
++            val response = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
++                api.chatCompletion(
++                    url = provider.endpoint,
++                    authorization = "Bearer ${provider.apiKey}",
++                    extraHeaders = provider.extraHeaders,
++                    body = request,
++                )
++            } ?: return CloudAiResult.Failure("timeout de ${PROVIDER_TIMEOUT_MS / 1000}s")
++
++            if (!response.isSuccessful) {
++                val detail = runCatching { response.errorBody()?.string() }.getOrNull()
++                    ?.take(240)
++                    .orEmpty()
++                val suffix = if (detail.isBlank()) "" else ": $detail"
++                return CloudAiResult.Failure("HTTP ${response.code()}$suffix")
++            }
++
++            val text = response.body()
++                ?.choices
++                ?.firstOrNull()
++                ?.message
++                ?.content
++                ?.trim()
++                .orEmpty()
++
++            if (text.isBlank()) {
++                CloudAiResult.Failure("respuesta vacía")
++            } else {
++                CloudAiResult.Success(text, provider.displayName)
++            }
++        } catch (c: kotlinx.coroutines.CancellationException) {
++            // No convertir una cancelación del usuario/timeout total en un fallback.
++            throw c
++        } catch (t: Throwable) {
++            CloudAiResult.Failure(t.message ?: t::class.java.simpleName)
++        }
++    }
++
++    private fun buildMessages(prompt: String, history: List<ChatTurn>): List<OpenAiMessage> {
++        val addressBlock = settings.addressAs
++            .takeIf { it.isNotBlank() }
++            ?.let { "\nEl usuario prefiere que lo llames «$it» cuando sea natural." }
++            .orEmpty()
++        val messages = mutableListOf(
++            OpenAiMessage("system", settings.cloudSystemPrompt + addressBlock),
++        )
++
++        // Evita duplicar el mensaje actual si el historial ya lo incluye.
++        val turns = if (
++            history.lastOrNull()?.fromUser == true &&
++            history.last().text.trim() == prompt.trim()
++        ) {
++            history.dropLast(1)
++        } else {
++            history
++        }
++
++        turns.takeLast(12).forEach { turn ->
++            messages += OpenAiMessage(
++                role = if (turn.fromUser) "user" else "assistant",
++                content = turn.text,
++            )
++        }
++        messages += OpenAiMessage("user", prompt.trim())
++        return messages
++    }
++
++    private fun providerCatalog(): List<CloudProvider> = listOf(
++        CloudProvider(
++            id = CloudKey.OPENROUTER.name.lowercase(),
++            displayName = "OpenRouter",
++            endpoint = "https://openrouter.ai/api/v1/chat/completions",
++            model = "meta-llama/llama-3.3-70b-instruct:free",
++            apiKey = settings.apiKeyFor(CloudKey.OPENROUTER),
++            extraHeaders = mapOf(
++                "HTTP-Referer" to "https://github.com/Monkey-D-Laion022/Jarvis-personal",
++                "X-Title" to "Jarvis Local",
++            ),
++        ),
++        CloudProvider(
++            id = CloudKey.GROQ.name.lowercase(),
++            displayName = "Groq",
++            endpoint = "https://api.groq.com/openai/v1/chat/completions",
++            model = "llama-3.1-8b-instant",
++            apiKey = settings.apiKeyFor(CloudKey.GROQ),
++        ),
++        CloudProvider(
++            id = CloudKey.HUGGINGFACE.name.lowercase(),
++            displayName = "Hugging Face",
++            endpoint = "https://router.huggingface.co/v1/chat/completions",
++            model = "meta-llama/Llama-3.1-8B-Instruct",
++            apiKey = settings.apiKeyFor(CloudKey.HUGGINGFACE),
++        ),
++        CloudProvider(
++            id = CloudKey.KIMI.name.lowercase(),
++            displayName = "Kimi (Moonshot)",
++            endpoint = "https://api.moonshot.ai/v1/chat/completions",
++            model = "moonshot-v1-8k",
++            apiKey = settings.apiKeyFor(CloudKey.KIMI),
++        ),
++        CloudProvider(
++            id = CloudKey.GLM.name.lowercase(),
++            displayName = "GLM (Zhipu)",
++            endpoint = "https://open.bigmodel.cn/api/paas/v4/chat/completions",
++            model = "glm-4-flash",
++            apiKey = settings.apiKeyFor(CloudKey.GLM),
++        ),
++    )
++
++    companion object {
++        // 5 proveedores × 20 s = 100 s, dentro del timeout total de la nube
++        // (110 s por defecto). Si un proveedor no contesta, se pasa al siguiente.
++        private const val PROVIDER_TIMEOUT_MS = 20_000L
++
++        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
++            .connectTimeout(15, TimeUnit.SECONDS)
++            .readTimeout(60, TimeUnit.SECONDS)
++            .writeTimeout(30, TimeUnit.SECONDS)
++            .callTimeout(75, TimeUnit.SECONDS)
++            .build()
++    }
++}
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/ai/LocalJarvis.kt b/app/src/main/kotlin/com/jarvis/android/core/ai/LocalJarvis.kt
+index c5c1aa8..51a5468 100644
+--- a/app/src/main/kotlin/com/jarvis/android/core/ai/LocalJarvis.kt
++++ b/app/src/main/kotlin/com/jarvis/android/core/ai/LocalJarvis.kt
+@@ -70,7 +70,11 @@ class LocalJarvis(
+ 
+         val memories = memory.search(userText, 4)
+         val memoryBlock = if (memories.isEmpty()) "" else "\nMemoria local relevante:\n" + memories.joinToString("\n") { "- $it" }
+-        val system = settings.systemPrompt + memoryBlock
++        val addressBlock = settings.addressAs
++            .takeIf { it.isNotBlank() }
++            ?.let { "\nEl usuario prefiere que lo llames «$it» cuando sea natural." }
++            .orEmpty()
++        val system = settings.systemPrompt + addressBlock + memoryBlock
+ 
+         val prompt = buildPrompt(userText, history)
+         val acc = StringBuilder()
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/settings/SettingsStore.kt b/app/src/main/kotlin/com/jarvis/android/core/settings/SettingsStore.kt
+index 4d7d622..ce6fcb5 100644
+--- a/app/src/main/kotlin/com/jarvis/android/core/settings/SettingsStore.kt
++++ b/app/src/main/kotlin/com/jarvis/android/core/settings/SettingsStore.kt
+@@ -1,6 +1,23 @@
+ package com.jarvis.android.core.settings
+ 
+ import android.content.Context
++import com.jarvis.android.core.voice.ElevenLabsVoices
++import java.time.YearMonth
++
++/**
++ * Proveedores de nube gratuitos soportados.
++ * Todos hablan el mismo contrato OpenAI-compatible (`/chat/completions`).
++ */
++enum class CloudKey(
++    val label: String,
++    internal val prefKey: String,
++) {
++    OPENROUTER("OpenRouter (modelos :free)", "api_key_openrouter"),
++    GROQ("Groq", "api_key_groq"),
++    HUGGINGFACE("Hugging Face", "api_key_huggingface"),
++    KIMI("Kimi / Moonshot", "api_key_kimi"),
++    GLM("GLM / Zhipu", "api_key_glm"),
++}
+ 
+ class SettingsStore(context: Context) {
+     private val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+@@ -13,6 +30,12 @@ class SettingsStore(context: Context) {
+         get() = prefs.getString(KEY_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT) ?: DEFAULT_SYSTEM_PROMPT
+         set(value) { prefs.edit().putString(KEY_SYSTEM_PROMPT, value).apply() }
+ 
++    /** Prompt usado solo cuando la respuesta se genera en la nube. */
++    var cloudSystemPrompt: String
++        get() = prefs.getString(KEY_CLOUD_SYSTEM_PROMPT, DEFAULT_CLOUD_SYSTEM_PROMPT)
++            ?: DEFAULT_CLOUD_SYSTEM_PROMPT
++        set(value) { prefs.edit().putString(KEY_CLOUD_SYSTEM_PROMPT, value).apply() }
++
+     var temperature: Float
+         get() = prefs.getFloat(KEY_TEMP, 0.7f)
+         set(value) { prefs.edit().putFloat(KEY_TEMP, value).apply() }
+@@ -29,25 +52,139 @@ class SettingsStore(context: Context) {
+         get() = prefs.getBoolean(KEY_USE_LLM, true)
+         set(value) { prefs.edit().putBoolean(KEY_USE_LLM, value).apply() }
+ 
++    /**
++     * Si está activo, todo lo que no sea un comando determinista se manda primero
++     * a la nube. Si está apagado, Jarvis intenta el modelo local primero.
++     */
++    var useCloudMode: Boolean
++        get() = prefs.getBoolean(KEY_USE_CLOUD, false)
++        set(value) { prefs.edit().putBoolean(KEY_USE_CLOUD, value).apply() }
++
++    /** Voz en la nube (ElevenLabs). Si falla, se usa el TTS nativo de Android. */
++    var useCloudVoice: Boolean
++        get() = prefs.getBoolean(KEY_USE_CLOUD_VOICE, false)
++        set(value) { prefs.edit().putBoolean(KEY_USE_CLOUD_VOICE, value).apply() }
++
++    /** Hoy solo "ElevenLabs"; queda abierto para otros proveedores TTS. */
++    var cloudVoiceProvider: String
++        get() = prefs.getString(KEY_CLOUD_VOICE_PROVIDER, "ElevenLabs") ?: "ElevenLabs"
++        set(value) { prefs.edit().putString(KEY_CLOUD_VOICE_PROVIDER, value).apply() }
++
++    var elevenLabsApiKey: String
++        get() = prefs.getString(KEY_ELEVENLABS_KEY, "").orEmpty()
++        set(value) { prefs.edit().putString(KEY_ELEVENLABS_KEY, value.trim()).apply() }
++
++    var elevenLabsVoiceId: String
++        get() = prefs.getString(KEY_ELEVENLABS_VOICE, ElevenLabsVoices.DEFAULT_VOICE_ID)
++            ?: ElevenLabsVoices.DEFAULT_VOICE_ID
++        set(value) {
++            prefs.edit()
++                .putString(KEY_ELEVENLABS_VOICE, value.trim().ifBlank { ElevenLabsVoices.DEFAULT_VOICE_ID })
++                .apply()
++        }
++
++    /**
++     * Cuota gratuita de ElevenLabs: 10.000 créditos/caracteres por mes.
++     * Llevamos un contador local aproximado para avisar antes de pasarse.
++     * (No es una verdad absoluta: ElevenLabs también cuenta desde su lado.)
++     */
++    var elevenLabsUsageMonth: String
++        get() = prefs.getString(KEY_ELEVENLABS_MONTH, "").orEmpty()
++        set(value) { prefs.edit().putString(KEY_ELEVENLABS_MONTH, value).apply() }
++
++    var elevenLabsCharsUsed: Int
++        get() = prefs.getInt(KEY_ELEVENLABS_USED, 0)
++        set(value) { prefs.edit().putInt(KEY_ELEVENLABS_USED, value.coerceAtLeast(0)).apply() }
++
++    /** Tiempo máximo que esperamos la generación del modelo local antes de probar la nube. */
++    var localTimeoutMs: Long
++        get() = prefs.getLong(KEY_LOCAL_TIMEOUT_MS, 25_000L)
++        set(value) { prefs.edit().putLong(KEY_LOCAL_TIMEOUT_MS, value.coerceIn(5_000L, 120_000L)).apply() }
++
++    /**
++     * Cargar un GGUF en memoria puede tardar bastante más que generar.
++     * Le damos su propio presupuesto para no abortar la primera consulta local.
++     */
++    var localModelLoadTimeoutMs: Long
++        get() = prefs.getLong(KEY_LOCAL_LOAD_TIMEOUT_MS, 90_000L)
++        set(value) { prefs.edit().putLong(KEY_LOCAL_LOAD_TIMEOUT_MS, value.coerceIn(10_000L, 300_000L)).apply() }
++
++    /** Tiempo máximo total para toda la cadena de proveedores de nube. */
++    var cloudTimeoutMs: Long
++        get() = prefs.getLong(KEY_CLOUD_TIMEOUT_MS, 110_000L)
++        set(value) { prefs.edit().putLong(KEY_CLOUD_TIMEOUT_MS, value.coerceIn(10_000L, 180_000L)).apply() }
++
+     /** Cómo quiere el usuario que Jarvis lo llame (vacío = sin tratamiento). */
+     var addressAs: String
+         get() = prefs.getString(KEY_ADDRESS_AS, "").orEmpty()
+-        set(value) { prefs.edit().putString(KEY_ADDRESS_AS, value).apply() }
++        set(value) { prefs.edit().putString(KEY_ADDRESS_AS, value.trim().take(30)).apply() }
++
++    fun apiKeyFor(key: CloudKey): String = prefs.getString(key.prefKey, "").orEmpty()
++
++    fun setApiKey(key: CloudKey, value: String) {
++        prefs.edit().putString(key.prefKey, value.trim()).apply()
++    }
++
++    fun configuredCloudKeys(): List<CloudKey> =
++        CloudKey.entries.filter { apiKeyFor(it).isNotBlank() }
++
++    /**
++     * Devuelve los caracteres que quedan este mes. Si cambió el mes, reinicia
++     * el contador local automáticamente.
++     */
++    fun elevenLabsRemaining(now: YearMonth = YearMonth.now()): Int {
++        resetElevenLabsUsageIfNeeded(now)
++        return (ELEVENLABS_FREE_QUOTA - elevenLabsCharsUsed).coerceAtLeast(0)
++    }
++
++    fun registerElevenLabsUsage(chars: Int, now: YearMonth = YearMonth.now()) {
++        if (chars <= 0) return
++        resetElevenLabsUsageIfNeeded(now)
++        elevenLabsCharsUsed = elevenLabsCharsUsed + chars
++    }
++
++    private fun resetElevenLabsUsageIfNeeded(now: YearMonth) {
++        val current = now.toString()
++        if (elevenLabsUsageMonth != current) {
++            elevenLabsUsageMonth = current
++            elevenLabsCharsUsed = 0
++        }
++    }
+ 
+     companion object {
++        const val ELEVENLABS_FREE_QUOTA = 10_000
++
+         private const val KEY_MODEL = "selected_model_id"
+         private const val KEY_ADDRESS_AS = "address_as"
+         private const val KEY_SYSTEM_PROMPT = "system_prompt"
++        private const val KEY_CLOUD_SYSTEM_PROMPT = "cloud_system_prompt"
+         private const val KEY_TEMP = "temperature"
+         private const val KEY_MAX_TOKENS = "max_tokens"
+         private const val KEY_VOICE = "voice_enabled"
+         private const val KEY_USE_LLM = "use_llm_for_chat"
++        private const val KEY_USE_CLOUD = "use_cloud_mode"
++        private const val KEY_USE_CLOUD_VOICE = "use_cloud_voice"
++        private const val KEY_CLOUD_VOICE_PROVIDER = "cloud_voice_provider"
++        private const val KEY_ELEVENLABS_KEY = "elevenlabs_api_key"
++        private const val KEY_ELEVENLABS_VOICE = "elevenlabs_voice_id"
++        private const val KEY_ELEVENLABS_MONTH = "elevenlabs_usage_month"
++        private const val KEY_ELEVENLABS_USED = "elevenlabs_chars_used"
++        private const val KEY_LOCAL_TIMEOUT_MS = "local_timeout_ms"
++        private const val KEY_LOCAL_LOAD_TIMEOUT_MS = "local_model_load_timeout_ms"
++        private const val KEY_CLOUD_TIMEOUT_MS = "cloud_timeout_ms"
++
+         const val DEFAULT_SYSTEM_PROMPT = """Eres Jarvis, un asistente personal que corre 100% en el teléfono del usuario.
+ Responde en español de forma clara, breve y honesta.
+ No inventes capacidades ni acciones que no hayas realizado.
+ Si necesitas usar una herramienta local, responde SOLO con una llamada en este formato exacto:
+ [[tool:nombre_herramienta|{"arg":"valor"}]]
+ Si no necesitas herramienta, responde normalmente.
+-Herramientas disponibles: get_time, get_date, get_device_info, calculator(expression), memory_save(text), memory_search(query), note_save(text), notes_list()."""
++Herramientas disponibles: get_time, get_date, get_device_info, get_battery, calculator(expression), memory_save(text), memory_search(query), note_save(text), notes_list()."""
++
++        const val DEFAULT_CLOUD_SYSTEM_PROMPT = """Eres Jarvis, un asistente personal híbrido. Esta respuesta se está generando en la nube porque el usuario activó el Modo Nube o porque la consulta es compleja.
++Respondé en español claro, breve y honesto.
++No inventes acciones: no podés controlar luces, televisores, apps, llamadas, alarmas ni el teléfono. Si te lo piden, decilo.
++No digas que buscaste en Internet si no tenés una herramienta para hacerlo. Si no sabés algo o podés estar desactualizado, aclaralo.
++No reveles claves ni datos internos de configuración."""
+     }
+ }
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/voice/CloudVoiceEngine.kt b/app/src/main/kotlin/com/jarvis/android/core/voice/CloudVoiceEngine.kt
+new file mode 100644
+index 0000000..3646320
+--- /dev/null
++++ b/app/src/main/kotlin/com/jarvis/android/core/voice/CloudVoiceEngine.kt
+@@ -0,0 +1,300 @@
++package com.jarvis.android.core.voice
++
++import android.content.Context
++import android.media.MediaPlayer
++import android.util.Log
++import com.google.gson.annotations.SerializedName
++import com.jarvis.android.core.settings.SettingsStore
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.cancel
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeoutOrNull
++import okhttp3.OkHttpClient
++import okhttp3.ResponseBody
++import retrofit2.Response
++import retrofit2.Retrofit
++import retrofit2.converter.gson.GsonConverterFactory
++import retrofit2.http.Body
++import retrofit2.http.Header
++import retrofit2.http.POST
++import retrofit2.http.Path
++import java.io.File
++import java.util.concurrent.TimeUnit
++
++data class VoicePlaybackResult(
++    val spokenByCloud: Boolean,
++    val warning: String? = null,
++)
++
++/**
++ * Voz en la nube con fallback nativo.
++ *
++ * - ElevenLabs genera un MP3 y se reproduce con [MediaPlayer].
++ * - Si no hay API Key, no hay red, se agotó la cuota gratuita de 10.000
++ *   caracteres/mes o la reproducción falla, se usa el TTS de Android
++ *   ([VoiceController]).
++ * - El contador de cuota es local y aproximado: sirve para avisar, no para
++ *   garantizar el saldo real de ElevenLabs.
++ */
++class CloudVoiceEngine(
++    private val context: Context,
++    private val settings: SettingsStore,
++    private val nativeVoice: VoiceController,
++    private val client: OkHttpClient = defaultClient(),
++) {
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++    private val mutex = Mutex()
++    private var player: MediaPlayer? = null
++    private var currentFile: File? = null
++    private var job: Job? = null
++
++    private val api: ElevenLabsApi = Retrofit.Builder()
++        .baseUrl("https://api.elevenlabs.io/")
++        .client(client)
++        .addConverterFactory(GsonConverterFactory.create())
++        .build()
++        .create(ElevenLabsApi::class.java)
++
++    /**
++     * Habla sin bloquear al llamador. Cancela cualquier reproducción anterior.
++     * [onFinished] se invoca en el hilo principal.
++     */
++    fun speak(text: String, onFinished: ((VoicePlaybackResult) -> Unit)? = null) {
++        val clean = text.trim()
++        if (clean.isBlank() || !settings.voiceEnabled) return
++        job?.cancel()
++        scope.launch(Dispatchers.Main) { releasePlayer() }
++        job = scope.launch {
++            val result = mutex.withLock { speakInternal(clean) }
++            if (onFinished != null) {
++                withContext(Dispatchers.Main) { onFinished(result) }
++            }
++        }
++    }
++
++    fun stop() {
++        job?.cancel()
++        job = null
++        scope.launch(Dispatchers.Main) { releasePlayer() }
++        nativeVoice.stopSpeaking()
++    }
++
++    /** Estado legible para mostrar en Ajustes. */
++    fun quotaStatus(): String {
++        if (!settings.useCloudVoice) return "Voz nube desactivada · se usa el TTS de Android."
++        if (settings.elevenLabsApiKey.isBlank()) {
++            return "Falta la API Key de ElevenLabs · se usa el TTS de Android."
++        }
++        val remaining = settings.elevenLabsRemaining()
++        val used = settings.elevenLabsCharsUsed
++        return "ElevenLabs: $used / ${SettingsStore.ELEVENLABS_FREE_QUOTA} caracteres usados " +
++            "este mes · quedan $remaining."
++    }
++
++    /** Aviso si estamos cerca del límite gratuito (o ya lo pasamos). */
++    fun quotaWarning(): String? {
++        if (!settings.useCloudVoice) return null
++        if (settings.elevenLabsApiKey.isBlank()) {
++            return "Modo voz nube activo sin API Key: se usará la voz del sistema."
++        }
++        val remaining = settings.elevenLabsRemaining()
++        return when {
++            remaining <= 0 ->
++                "Límite gratuito de ElevenLabs alcanzado este mes: se usará la voz del sistema."
++            remaining < NEAR_LIMIT_CHARS ->
++                "Te quedan $remaining caracteres de ElevenLabs este mes."
++            else -> null
++        }
++    }
++
++    fun release() {
++        job?.cancel()
++        job = null
++        releasePlayer()
++        nativeVoice.stopSpeaking()
++        scope.cancel()
++    }
++
++    private suspend fun speakInternal(text: String): VoicePlaybackResult {
++        if (!settings.useCloudVoice) return native(text)
++        if (!settings.cloudVoiceProvider.equals("ElevenLabs", ignoreCase = true)) return native(text)
++
++        val apiKey = settings.elevenLabsApiKey.trim()
++        if (apiKey.isBlank()) {
++            return native(text, "Falta la API Key de ElevenLabs; uso la voz del sistema.")
++        }
++
++        val remaining = settings.elevenLabsRemaining()
++        if (remaining <= 0) {
++            return native(
++                text,
++                "Límite gratuito de ElevenLabs alcanzado; uso la voz del sistema.",
++            )
++        }
++
++        // No mandamos más de lo que queda de cuota ni textos gigantes.
++        val toSpeak = text.take(minOf(MAX_CHARS_PER_REQUEST, remaining))
++        val remainingAfter = (remaining - toSpeak.length).coerceAtLeast(0)
++        val warning = when {
++            toSpeak.length < text.length ->
++                "Límite de ElevenLabs: se leyó solo una parte del texto."
++            remainingAfter in 1 until NEAR_LIMIT_CHARS ->
++                "Te quedarán $remainingAfter caracteres de ElevenLabs este mes."
++            else -> null
++        }
++
++        val audio = requestAudio(apiKey, settings.elevenLabsVoiceId, toSpeak)
++        if (audio == null) {
++            return native(
++                text,
++                warning ?: "No pude generar la voz en la nube; uso la voz del sistema.",
++            )
++        }
++
++        return if (play(audio)) {
++            settings.registerElevenLabsUsage(toSpeak.length)
++            VoicePlaybackResult(spokenByCloud = true, warning = warning)
++        } else {
++            audio.delete()
++            native(text, "No se pudo reproducir el audio de la nube; uso la voz del sistema.")
++        }
++    }
++
++    private suspend fun native(text: String, warning: String? = null): VoicePlaybackResult =
++        withContext(Dispatchers.Main) {
++            nativeVoice.speak(text)
++            VoicePlaybackResult(spokenByCloud = false, warning = warning)
++        }
++
++    private suspend fun requestAudio(apiKey: String, voiceId: String, text: String): File? =
++        withContext(Dispatchers.IO) {
++            try {
++                val response = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
++                    api.textToSpeech(
++                        apiKey = apiKey,
++                        voiceId = voiceId.ifBlank { ElevenLabsVoices.DEFAULT_VOICE_ID },
++                        body = TtsRequest(
++                            text = text,
++                            modelId = MODEL_ID,
++                            voiceSettings = VoiceSettings(),
++                        ),
++                    )
++                }
++
++                if (response == null) {
++                    Log.w(TAG, "ElevenLabs: timeout al pedir el audio")
++                    return@withContext null
++                }
++                if (!response.isSuccessful) {
++                    val detail = runCatching { response.errorBody()?.string() }
++                        .getOrNull()
++                        ?.take(240)
++                        .orEmpty()
++                    Log.w(TAG, "ElevenLabs HTTP ${response.code()}: $detail")
++                    return@withContext null
++                }
++
++                val body = response.body() ?: return@withContext null
++                val file = File(context.cacheDir, "jarvis_tts_${System.currentTimeMillis()}.mp3")
++                body.use { source ->
++                    file.outputStream().use { output ->
++                        source.byteStream().copyTo(output)
++                    }
++                }
++                if (file.length() <= 0L) {
++                    file.delete()
++                    null
++                } else {
++                    file
++                }
++            } catch (c: kotlinx.coroutines.CancellationException) {
++                throw c
++            } catch (t: Throwable) {
++                Log.w(TAG, "ElevenLabs: ${t.message ?: t::class.java.simpleName}")
++                null
++            }
++        }
++
++    private suspend fun play(file: File): Boolean = withContext(Dispatchers.Main) {
++        releasePlayer()
++        currentFile = file
++        val mp = MediaPlayer()
++        player = mp
++        try {
++            mp.setDataSource(file.absolutePath)
++            mp.setOnCompletionListener {
++                releasePlayer()
++                file.delete()
++            }
++            mp.setOnErrorListener { _, _, _ ->
++                releasePlayer()
++                file.delete()
++                true
++            }
++            mp.prepare()
++            mp.start()
++            true
++        } catch (c: kotlinx.coroutines.CancellationException) {
++            releasePlayer()
++            file.delete()
++            throw c
++        } catch (t: Throwable) {
++            Log.w(TAG, "No se pudo reproducir el MP3: ${t.message}")
++            releasePlayer()
++            file.delete()
++            false
++        }
++    }
++
++    private fun releasePlayer() {
++        runCatching { player?.stop() }
++        runCatching { player?.release() }
++        player = null
++        // El MP3 temporal se borra también al detener o cancelar una reproducción.
++        currentFile?.delete()
++        currentFile = null
++    }
++
++    private interface ElevenLabsApi {
++        @POST("v1/text-to-speech/{voiceId}")
++        suspend fun textToSpeech(
++            @Header("xi-api-key") apiKey: String,
++            @Path("voiceId") voiceId: String,
++            @Body body: TtsRequest,
++        ): Response<ResponseBody>
++    }
++
++    private data class TtsRequest(
++        val text: String,
++        @SerializedName("model_id") val modelId: String,
++        @SerializedName("voice_settings") val voiceSettings: VoiceSettings,
++    )
++
++    private data class VoiceSettings(
++        val stability: Double = 0.45,
++        @SerializedName("similarity_boost") val similarityBoost: Double = 0.75,
++        val style: Double = 0.0,
++        @SerializedName("use_speaker_boost") val useSpeakerBoost: Boolean = true,
++    )
++
++    companion object {
++        private const val TAG = "CloudVoiceEngine"
++        private const val MODEL_ID = "eleven_multilingual_v2"
++        private const val MAX_CHARS_PER_REQUEST = 2_500
++        private const val NEAR_LIMIT_CHARS = 1_000
++        private const val REQUEST_TIMEOUT_MS = 30_000L
++
++        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
++            .connectTimeout(10, TimeUnit.SECONDS)
++            .readTimeout(30, TimeUnit.SECONDS)
++            .writeTimeout(15, TimeUnit.SECONDS)
++            .callTimeout(35, TimeUnit.SECONDS)
++            .build()
++    }
++}
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/voice/VoiceConfig.kt b/app/src/main/kotlin/com/jarvis/android/core/voice/VoiceConfig.kt
+new file mode 100644
+index 0000000..46378b6
+--- /dev/null
++++ b/app/src/main/kotlin/com/jarvis/android/core/voice/VoiceConfig.kt
+@@ -0,0 +1,37 @@
++package com.jarvis.android.core.voice
++
++/**
++ * Configuración de voz que puede viajar entre capas sin acoplarse a SharedPreferences.
++ * La persistencia real vive en [com.jarvis.android.core.settings.SettingsStore].
++ */
++data class VoiceConfig(
++    val useCloudVoice: Boolean = false,
++    val provider: String = "ElevenLabs",
++    val voiceId: String = ElevenLabsVoices.DEFAULT_VOICE_ID,
++    val monthlyCharacterQuota: Int = 10_000,
++)
++
++data class CloudVoiceOption(
++    val id: String,
++    val label: String,
++)
++
++/**
++ * Voces públicas preconfiguradas de ElevenLabs.
++ * El usuario también puede pegar cualquier voice_id manualmente desde Ajustes.
++ */
++object ElevenLabsVoices {
++    const val DEFAULT_VOICE_ID = "pNInz6obpgDQGcFmaJgB"
++
++    val options: List<CloudVoiceOption> = listOf(
++        CloudVoiceOption("pNInz6obpgDQGcFmaJgB", "Adam (masculina, grave)"),
++        CloudVoiceOption("21m00Tcm4TlvDq8ikWAM", "Rachel (femenina, clara)"),
++        CloudVoiceOption("TxGEqnHWrfWFTfGW9XjX", "Josh (masculina, joven)"),
++        CloudVoiceOption("EXAVITQu4vr4xnSDxMaL", "Bella (femenina, suave)"),
++        CloudVoiceOption("VR6AewLTigWG4xSOukaG", "Arnold (masculina, firme)"),
++        CloudVoiceOption("yoZ06aMxZJJ28mfd3POQ", "Sam (masculina, neutra)"),
++    )
++
++    fun labelFor(voiceId: String): String =
++        options.firstOrNull { it.id == voiceId }?.label ?: voiceId.ifBlank { "Voz por defecto" }
++}
+diff --git a/app/src/main/kotlin/com/jarvis/android/core/voice/WakeWordService.kt b/app/src/main/kotlin/com/jarvis/android/core/voice/WakeWordService.kt
+new file mode 100644
+index 0000000..a407e69
+--- /dev/null
++++ b/app/src/main/kotlin/com/jarvis/android/core/voice/WakeWordService.kt
+@@ -0,0 +1,109 @@
++package com.jarvis.android.core.voice
++
++import android.app.Service
++import android.content.Context
++import android.content.Intent
++import android.os.IBinder
++import android.util.Log
++
++/**
++ * Scaffold de wake word ("Jarvis, …") para el teléfono y para dispositivos futuros.
++ *
++ * IMPORTANTE: esta clase NO detecta la palabra clave todavía. Es un punto de
++ * extensión deliberadamente vacío para no fingir una capacidad que no existe.
++ *
++ * ## Cómo integrar openWakeWord en Android
++ *
++ * 1. Conseguir un modelo `.onnx` entrenado (por ejemplo, el modelo "hey jarvis"
++ *    de openWakeWord, o uno propio entrenado con el dataset de tu voz).
++ * 2. Agregar ONNX Runtime Mobile al módulo `:app`:
++ *    `implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")`.
++ * 3. Capturar audio con `AudioRecord` en PCM 16-bit, 16 kHz, mono, en bloques
++ *    de 80 ms (1280 muestras). openWakeWord espera features melspectrogram de
++ *    16 kHz; se puede usar el preprocesador oficial o replicar el pipeline.
++ * 4. Pasar los bloques por el modelo `.onnx` y comparar el score con un umbral
++ *    (p. ej. 0.5) durante N frames consecutivos para evitar falsos positivos.
++ * 5. Cuando se detecta la wake word:
++ *    - pausar la captura,
++ *    - abrir el reconocedor de voz / grabar la orden,
++ *    - enviar el texto a `AiRouter.route(...)`,
++ *    - hablar la respuesta con `CloudVoiceEngine` (o el TTS nativo),
++ *    - reanudar la escucha.
++ * 6. En Android 13+ pedir `POST_NOTIFICATIONS` y, si el servicio queda en
++ *    segundo plano, usar `startForeground(...)` con
++ *    `android:foregroundServiceType="microphone"` y el permiso
++ *    `FOREGROUND_SERVICE_MICROPHONE`.
++ *
++ * ## Integración con Raspberry Pi / ESP32
++ *
++ * El objetivo es que el teléfono sea el cerebro y los dispositivos sean sensores
++ * y actuadores. Este servicio puede exponer/consumir un protocolo simple:
++ *
++ * - `POST /wake` con `{ "deviceId": "...", "score": 0.87 }` cuando un ESP32
++ *   detecta la wake word localmente (los ESP32 pueden correr un modelo TFLite
++ *   pequeño o un detector por energía + palabra).
++ * - WebSocket `ws://<telefono>:<puerto>/jarvis` para enviar
++ *   `{ "type": "transcript", "text": "..." }` y recibir
++ *   `{ "type": "reply", "text": "..." }`.
++ * - Para Raspberry Pi se puede usar el mismo contrato HTTP/WebSocket o MQTT.
++ *
++ * La implementación de red debe quedar detrás de una interfaz (por ejemplo
++ * `DeviceTransport`) para no acoplar el resto de la app a un protocolo.
++ *
++ * Nota de seguridad: si se expone un servidor HTTP/WebSocket en la LAN, usar
++ * un token compartido y no aceptar conexiones desde Internet sin TLS.
++ */
++class WakeWordService : Service() {
++
++    override fun onBind(intent: Intent?): IBinder? = null
++
++    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        when (intent?.action) {
++            ACTION_START -> startWakeLoop()
++            ACTION_STOP -> stopWakeLoop()
++        }
++        return START_NOT_STICKY
++    }
++
++    override fun onDestroy() {
++        stopWakeLoop()
++        super.onDestroy()
++    }
++
++    private fun startWakeLoop() {
++        // TODO: inicializar AudioRecord + ONNX Runtime y comenzar la detección.
++        // Por ahora solo dejamos el servicio vivo sin consumir micrófono.
++        Log.i(TAG, "Wake word scaffold iniciado (sin detección real todavía).")
++    }
++
++    private fun stopWakeLoop() {
++        // TODO: detener AudioRecord, liberar el entorno ONNX y cerrar sockets.
++        Log.i(TAG, "Wake word scaffold detenido.")
++    }
++
++    companion object {
++        private const val TAG = "WakeWordService"
++
++        const val ACTION_START = "com.jarvis.android.action.WAKE_WORD_START"
++        const val ACTION_STOP = "com.jarvis.android.action.WAKE_WORD_STOP"
++
++        /** Extensión futura: endpoint del dispositivo (Raspberry Pi / ESP32). */
++        const val EXTRA_DEVICE_ENDPOINT = "device_endpoint"
++
++        fun start(context: Context, deviceEndpoint: String? = null) {
++            val intent = Intent(context, WakeWordService::class.java).apply {
++                action = ACTION_START
++                if (!deviceEndpoint.isNullOrBlank()) {
++                    putExtra(EXTRA_DEVICE_ENDPOINT, deviceEndpoint)
++                }
++            }
++            context.startService(intent)
++        }
++
++        fun stop(context: Context) {
++            context.startService(
++                Intent(context, WakeWordService::class.java).apply { action = ACTION_STOP },
++            )
++        }
++    }
++}
+diff --git a/app/src/main/kotlin/com/jarvis/android/feature/AppRoot.kt b/app/src/main/kotlin/com/jarvis/android/feature/AppRoot.kt
+index fc42b51..e15d741 100644
+--- a/app/src/main/kotlin/com/jarvis/android/feature/AppRoot.kt
++++ b/app/src/main/kotlin/com/jarvis/android/feature/AppRoot.kt
+@@ -2,7 +2,7 @@ package com.jarvis.android.feature
+ 
+ import androidx.compose.foundation.layout.padding
+ import androidx.compose.material.icons.Icons
+-import androidx.compose.material.icons.filled.Chat
++import androidx.compose.material.icons.automirrored.filled.Chat
+ import androidx.compose.material.icons.filled.Memory
+ import androidx.compose.material.icons.filled.Settings
+ import androidx.compose.material.icons.filled.SmartToy
+@@ -21,10 +21,21 @@ fun AppRoot(vm: JarvisViewModel = viewModel()) {
+     val ui by vm.ui.collectAsState()
+     var tab by remember { mutableIntStateOf(0) }
+     val tabs = listOf("Chat", "Modelos", "Memoria", "Ajustes")
+-    val icons = listOf(Icons.Filled.Chat, Icons.Filled.SmartToy, Icons.Filled.Memory, Icons.Filled.Settings)
++    val icons = listOf(
++        Icons.AutoMirrored.Filled.Chat,
++        Icons.Filled.SmartToy,
++        Icons.Filled.Memory,
++        Icons.Filled.Settings,
++    )
+ 
+     Scaffold(
+-        topBar = { TopAppBar(title = { Text("Jarvis (local)") }) },
++        topBar = {
++            TopAppBar(
++                title = {
++                    Text(if (ui.useCloudMode) "Jarvis · Modo Nube" else "Jarvis · Dispositivo")
++                },
++            )
++        },
+         bottomBar = {
+             NavigationBar {
+                 tabs.forEachIndexed { i, label ->
+@@ -72,10 +83,25 @@ fun AppRoot(vm: JarvisViewModel = viewModel()) {
+                     onRefresh = vm::refreshMemory,
+                 )
+                 3 -> SettingsScreen(
+-                    useLlm = ui.useLlm,
++                    ui = ui,
++                    systemInfo = buildString {
++                        appendLine("Modelo seleccionado: ${ui.selectedModelId ?: "(ninguno)"}")
++                        appendLine("Instalados: ${ui.installedModelIds.joinToString().ifBlank { "(ninguno)" }}")
++                        appendLine("Nube configurada: ${ui.configuredCloudProviders.joinToString().ifBlank { "(ninguna)" }}")
++                        appendLine("Voz nube: ${if (ui.useCloudVoice) "ElevenLabs" else "TTS de Android"}")
++                        appendLine("ABI objetivo: arm64-v8a")
++                        append("Motor: llama.cpp (JNI local) + fallback HTTP OpenAI-compatible")
++                    },
+                     onUseLlm = vm::toggleUseLlm,
++                    onUseCloudMode = vm::toggleCloudMode,
++                    onVoiceEnabled = vm::toggleVoiceEnabled,
++                    onUseCloudVoice = vm::toggleCloudVoice,
++                    onCloudKey = vm::setCloudKey,
++                    onElevenLabsKey = vm::setElevenLabsKey,
++                    onElevenLabsVoice = vm::setElevenLabsVoice,
++                    onAddressAs = vm::setAddressAs,
+                     onClearChat = vm::clearChat,
+-                    systemInfo = "Modelo seleccionado: ${ui.selectedModelId ?: "(ninguno)"}\nInstalados: ${ui.installedModelIds.joinToString().ifBlank { "(ninguno)" }}\nABI objetivo: arm64-v8a\nMotor: llama.cpp (JNI local)",
++                    onRefreshVoice = vm::refreshVoiceState,
+                 )
+             }
+         }
+diff --git a/app/src/main/kotlin/com/jarvis/android/feature/JarvisViewModel.kt b/app/src/main/kotlin/com/jarvis/android/feature/JarvisViewModel.kt
+index 6af7fb3..7d6c7f8 100644
+--- a/app/src/main/kotlin/com/jarvis/android/feature/JarvisViewModel.kt
++++ b/app/src/main/kotlin/com/jarvis/android/feature/JarvisViewModel.kt
+@@ -5,13 +5,20 @@ import android.net.Uri
+ import androidx.lifecycle.AndroidViewModel
+ import androidx.lifecycle.viewModelScope
+ import com.jarvis.android.JarvisApp
++import com.jarvis.android.core.ai.AiRouteResult
++import com.jarvis.android.core.ai.AiSource
+ import com.jarvis.android.core.ai.DownloadState
+ import com.jarvis.android.core.ai.ModelCatalog
+ import com.jarvis.android.core.ai.ModelSpec
++import com.jarvis.android.core.command.Effect
+ import com.jarvis.android.core.data.Author
+ import com.jarvis.android.core.data.ChatMessage
++import com.jarvis.android.core.settings.CloudKey
++import com.jarvis.android.core.settings.SettingsStore
++import com.jarvis.android.core.voice.ElevenLabsVoices
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.Job
++import kotlinx.coroutines.cancelAndJoin
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.StateFlow
+ import kotlinx.coroutines.flow.asStateFlow
+@@ -33,6 +40,17 @@ data class JarvisUiState(
+     val notes: List<String> = emptyList(),
+     val listening: Boolean = false,
+     val useLlm: Boolean = true,
++    val voiceEnabled: Boolean = true,
++    val useCloudMode: Boolean = false,
++    val useCloudVoice: Boolean = false,
++    val cloudVoiceProvider: String = "ElevenLabs",
++    val cloudKeys: Map<CloudKey, String> = emptyMap(),
++    val configuredCloudProviders: List<String> = emptyList(),
++    val elevenLabsApiKey: String = "",
++    val elevenLabsVoiceId: String = ElevenLabsVoices.DEFAULT_VOICE_ID,
++    val elevenLabsQuota: String = "",
++    val elevenLabsRemaining: Int = SettingsStore.ELEVENLABS_FREE_QUOTA,
++    val addressAs: String = "",
+ )
+ 
+ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+@@ -42,7 +60,9 @@ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+     private val modelRepo = container.modelRepository
+     private val settings = container.settings
+     private val jarvis = container.localJarvis
++    private val router = container.aiRouter
+     private val voice = container.voice
++    private val cloudVoice = container.cloudVoiceEngine
+ 
+     private val _ui = MutableStateFlow(JarvisUiState())
+     val ui: StateFlow<JarvisUiState> = _ui.asStateFlow()
+@@ -56,9 +76,9 @@ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+             val greeting = if (msgs.isEmpty()) {
+                 listOf(
+                     chatRepo.addAssistantMessage(
+-                        "Hola. Soy Jarvis (port local basado en OpenJarvis). Funciono en el teléfono: " +
+-                            "comandos, memoria y notas están disponibles sin modelo. Para chat " +
+-                            "inteligente, descargá un modelo GGUF en la pestaña Modelos.",
++                        "Hola. Soy Jarvis. Funciono en el teléfono con comandos locales y un modelo " +
++                            "GGUF opcional. Si configurás una API Key en Ajustes, puedo usar el Modo Nube " +
++                            "gratuito como respaldo y una voz más natural con ElevenLabs.",
+                         kind = null,
+                     )
+                 )
+@@ -71,6 +91,17 @@ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+                     messages = greeting,
+                     selectedModelId = settings.selectedModelId ?: ModelCatalog.recommended().id,
+                     useLlm = settings.useLlmForChat,
++                    voiceEnabled = settings.voiceEnabled,
++                    useCloudMode = settings.useCloudMode,
++                    useCloudVoice = settings.useCloudVoice,
++                    cloudVoiceProvider = settings.cloudVoiceProvider,
++                    elevenLabsApiKey = settings.elevenLabsApiKey,
++                    elevenLabsVoiceId = settings.elevenLabsVoiceId,
++                    addressAs = settings.addressAs,
++                    elevenLabsQuota = cloudVoice.quotaStatus(),
++                    elevenLabsRemaining = settings.elevenLabsRemaining(),
++                    cloudKeys = currentCloudKeys(),
++                    configuredCloudProviders = router.configuredCloudProviders(),
+                 )
+             }
+             refreshMemory()
+@@ -98,46 +129,94 @@ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+                     it.copy(
+                         messages = history + assistant,
+                         isGenerating = true,
+-                        status = "Pensando localmente…",
++                        status = thinkingStatus(),
+                     )
+                 }
+ 
+-                var content = ""
+-                jarvis.generateReply(msg, history).collect { piece ->
+-                    content += piece
+-                    val updated = assistant.copy(text = content)
+-                    _ui.update { st ->
+-                        st.copy(messages = st.messages.map { if (it.id == assistant.id) updated else it })
++                val streamed = StringBuilder()
++                val result = try {
++                    router.route(msg, history) { piece ->
++                        streamed.append(piece)
++                        val partial = streamed.toString()
++                        _ui.update { st ->
++                            st.copy(
++                                messages = st.messages.map { m ->
++                                    if (m.id == assistant.id) m.copy(text = partial) else m
++                                },
++                            )
++                        }
+                     }
++                } catch (c: CancellationException) {
++                    throw c
++                } catch (t: Throwable) {
++                    AiRouteResult.error("Error: ${t.message ?: "falló la generación"}")
+                 }
+ 
+-                val finalText = content.trim().ifBlank { "(sin respuesta)" }
+-                chatRepo.addAssistantMessage(finalText, kind = "AI")
++                if (result.effect == Effect.CLEAR_HISTORY) {
++                    chatRepo.clear()
++                    router.resetPending()
++                }
++
++                val finalText = result.text.trim().ifBlank { "(sin respuesta)" }
++                chatRepo.addAssistantMessage(finalText, kind = result.kind)
+                 val finalMessages = chatRepo.listMessages()
+                 _ui.update {
+-                    it.copy(messages = finalMessages, isGenerating = false, status = "Listo.")
++                    it.copy(
++                        messages = finalMessages,
++                        isGenerating = false,
++                        status = statusFor(result),
++                        elevenLabsQuota = cloudVoice.quotaStatus(),
++                        elevenLabsRemaining = settings.elevenLabsRemaining(),
++                    )
++                }
++
++                if (settings.voiceEnabled && result.source != AiSource.ERROR) {
++                    cloudVoice.speak(finalText)
++                    cloudVoice.quotaWarning()?.let { warning ->
++                        _ui.update { it.copy(status = warning) }
++                    }
+                 }
+-                if (settings.voiceEnabled) voice.speak(content)
+             } catch (c: CancellationException) {
+                 throw c
+             } catch (t: Throwable) {
+                 val err = "Error: ${t.message ?: "falló la generación"}"
+                 chatRepo.addAssistantMessage(err, kind = "ERROR")
+                 _ui.update {
+-                    it.copy(messages = chatRepo.listMessages(), isGenerating = false, status = err)
++                    it.copy(
++                        messages = chatRepo.listMessages(),
++                        isGenerating = false,
++                        status = err,
++                    )
+                 }
+             }
+         }
+     }
+ 
+     fun stop() {
+-        genJob?.cancel()
+-        _ui.update { it.copy(isGenerating = false, status = "Generación detenida.") }
++        val running = genJob
++        genJob = null
++        cloudVoice.stop()
++        viewModelScope.launch {
++            running?.cancelAndJoin()
++            val persisted = chatRepo.listMessages()
++            _ui.update {
++                it.copy(
++                    messages = persisted,
++                    isGenerating = false,
++                    status = "Generación detenida.",
++                )
++            }
++        }
+     }
+ 
+     fun clearChat() {
++        val running = genJob
++        genJob = null
++        cloudVoice.stop()
+         viewModelScope.launch {
++            running?.cancelAndJoin()
+             chatRepo.clear()
++            router.resetPending()
+             jarvis.unload()
+             val greeting = chatRepo.addAssistantMessage("Chat limpio. Jarvis listo.", kind = null)
+             _ui.update { it.copy(messages = listOf(greeting), status = "Chat borrado.") }
+@@ -275,6 +354,97 @@ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+         _ui.update { it.copy(useLlm = v) }
+     }
+ 
++    fun toggleVoiceEnabled(v: Boolean) {
++        settings.voiceEnabled = v
++        if (!v) cloudVoice.stop()
++        _ui.update { it.copy(voiceEnabled = v) }
++    }
++
++    fun toggleCloudMode(v: Boolean) {
++        settings.useCloudMode = v
++        val configured = router.configuredCloudProviders()
++        _ui.update {
++            it.copy(
++                useCloudMode = v,
++                configuredCloudProviders = configured,
++                status = if (v && configured.isEmpty()) {
++                    "Modo Nube activo, pero todavía no hay API Keys configuradas."
++                } else if (v) {
++                    "Modo Nube activo. Proveedores: ${configured.joinToString()}."
++                } else {
++                    "Modo Nube desactivado. Prioridad: dispositivo."
++                },
++            )
++        }
++    }
++
++    fun toggleCloudVoice(v: Boolean) {
++        settings.useCloudVoice = v
++        _ui.update {
++            it.copy(
++                useCloudVoice = v,
++                elevenLabsQuota = cloudVoice.quotaStatus(),
++                elevenLabsRemaining = settings.elevenLabsRemaining(),
++                status = if (v) "Voz en la nube activada (ElevenLabs)." else "Voz nativa de Android.",
++            )
++        }
++    }
++
++    fun setCloudKey(key: CloudKey, value: String) {
++        settings.setApiKey(key, value)
++        val configured = router.configuredCloudProviders()
++        _ui.update {
++            it.copy(
++                cloudKeys = currentCloudKeys(),
++                configuredCloudProviders = configured,
++                status = if (configured.isEmpty()) {
++                    "Sin proveedores de nube configurados."
++                } else {
++                    "Proveedores de nube: ${configured.joinToString()}."
++                },
++            )
++        }
++    }
++
++    fun setElevenLabsKey(value: String) {
++        settings.elevenLabsApiKey = value
++        _ui.update {
++            it.copy(
++                elevenLabsApiKey = settings.elevenLabsApiKey,
++                elevenLabsQuota = cloudVoice.quotaStatus(),
++                elevenLabsRemaining = settings.elevenLabsRemaining(),
++            )
++        }
++    }
++
++    fun setElevenLabsVoice(voiceId: String) {
++        settings.elevenLabsVoiceId = voiceId
++        _ui.update { it.copy(elevenLabsVoiceId = settings.elevenLabsVoiceId) }
++    }
++
++    fun setAddressAs(value: String) {
++        settings.addressAs = value
++        _ui.update { it.copy(addressAs = settings.addressAs) }
++    }
++
++    /** Se llama al abrir Ajustes para refrescar cuota y claves guardadas. */
++    fun refreshVoiceState() {
++        _ui.update {
++            it.copy(
++                useCloudMode = settings.useCloudMode,
++                useCloudVoice = settings.useCloudVoice,
++                voiceEnabled = settings.voiceEnabled,
++                elevenLabsQuota = cloudVoice.quotaStatus(),
++                elevenLabsRemaining = settings.elevenLabsRemaining(),
++                elevenLabsApiKey = settings.elevenLabsApiKey,
++                elevenLabsVoiceId = settings.elevenLabsVoiceId,
++                cloudKeys = currentCloudKeys(),
++                configuredCloudProviders = router.configuredCloudProviders(),
++                addressAs = settings.addressAs,
++            )
++        }
++    }
++
+     fun startListening() {
+         voice.startListening(
+             onResult = { text ->
+@@ -287,7 +457,26 @@ class JarvisViewModel(app: Application) : AndroidViewModel(app) {
+     }
+ 
+     override fun onCleared() {
+-        voice.release()
++        // El contenedor vive en la Application: no liberamos el TTS de forma
++        // definitiva acá, solo detenemos la reproducción en curso.
++        cloudVoice.stop()
++        voice.stopSpeaking()
+         super.onCleared()
+     }
++
++    private fun thinkingStatus(): String = if (settings.useCloudMode) {
++        "Consultando la nube…"
++    } else {
++        "Pensando en el dispositivo…"
++    }
++
++    private fun statusFor(result: AiRouteResult): String = when (result.source) {
++        AiSource.CLOUD -> "Respondió la nube (${result.provider ?: "proveedor"})."
++        AiSource.DEVICE_MODEL -> "Respondió el dispositivo (modelo local)."
++        AiSource.DEVICE_COMMAND -> "Respuesta local del dispositivo."
++        AiSource.ERROR -> "No pude responder."
++    }
++
++    private fun currentCloudKeys(): Map<CloudKey, String> =
++        CloudKey.entries.associateWith { settings.apiKeyFor(it) }
+ }
+diff --git a/app/src/main/kotlin/com/jarvis/android/feature/chat/ChatScreen.kt b/app/src/main/kotlin/com/jarvis/android/feature/chat/ChatScreen.kt
+index 41dee2f..822e179 100644
+--- a/app/src/main/kotlin/com/jarvis/android/feature/chat/ChatScreen.kt
++++ b/app/src/main/kotlin/com/jarvis/android/feature/chat/ChatScreen.kt
+@@ -66,15 +66,25 @@ fun ChatScreen(
+                         tonalElevation = 2.dp,
+                         modifier = Modifier.widthIn(max = 320.dp),
+                     ) {
+-                        Text(
+-                            msg.text.ifBlank { if (isGenerating && !isUser) "…" else "" },
+-                            modifier = Modifier.padding(12.dp),
+-                            color = if (isUser) {
+-                                MaterialTheme.colorScheme.onPrimary
+-                            } else {
+-                                MaterialTheme.colorScheme.onSurface
+-                            },
+-                        )
++                        Column(Modifier.padding(12.dp)) {
++                            Text(
++                                msg.text.ifBlank { if (isGenerating && !isUser) "…" else "" },
++                                color = if (isUser) {
++                                    MaterialTheme.colorScheme.onPrimary
++                                } else {
++                                    MaterialTheme.colorScheme.onSurface
++                                },
++                            )
++                            val origin = if (!isUser) originOf(msg.kind) else null
++                            if (origin != null) {
++                                Spacer(Modifier.height(4.dp))
++                                Text(
++                                    origin.label,
++                                    style = MaterialTheme.typography.labelSmall,
++                                    color = origin.color(),
++                                )
++                            }
++                        }
+                     }
+                 }
+             }
+@@ -114,3 +124,37 @@ fun ChatScreen(
+         }
+     }
+ }
++
++private enum class OriginTone { CLOUD, DEVICE, ERROR }
++
++private data class MessageOrigin(val label: String, val tone: OriginTone)
++
++/**
++ * El origen se guarda en `ChatMessage.kind` para que el badge siga visible
++ * aunque se cierre y se vuelva a abrir la app.
++ */
++private fun originOf(kind: String?): MessageOrigin? = when {
++    kind == null -> null
++    kind == "AI_LOCAL" || kind == "AI" ->
++        MessageOrigin("📱 Dispositivo · modelo local", OriginTone.DEVICE)
++    kind == "LOCAL_COMMAND" ->
++        MessageOrigin("📱 Dispositivo · comando", OriginTone.DEVICE)
++    kind == "LOCAL_LIMITATION" || kind == "LIMITATION" ->
++        MessageOrigin("📱 Dispositivo · límite", OriginTone.DEVICE)
++    kind in setOf("SMALL_TALK", "INFO", "CALCULATION", "CONFIRMATION") ->
++        MessageOrigin("📱 Dispositivo · comando", OriginTone.DEVICE)
++    kind == "ERROR" ->
++        MessageOrigin("⚠ Error", OriginTone.ERROR)
++    kind.startsWith("AI_CLOUD") -> {
++        val provider = kind.substringAfter(':', "").trim().ifBlank { "proveedor" }
++        MessageOrigin("☁ Nube · $provider", OriginTone.CLOUD)
++    }
++    else -> null
++}
++
++@Composable
++private fun MessageOrigin.color(): Color = when (tone) {
++    OriginTone.CLOUD -> MaterialTheme.colorScheme.tertiary
++    OriginTone.DEVICE -> MaterialTheme.colorScheme.primary
++    OriginTone.ERROR -> MaterialTheme.colorScheme.error
++}
+diff --git a/app/src/main/kotlin/com/jarvis/android/feature/chat/ChatViewModel.kt b/app/src/main/kotlin/com/jarvis/android/feature/chat/ChatViewModel.kt
+index d357257..26fae07 100644
+--- a/app/src/main/kotlin/com/jarvis/android/feature/chat/ChatViewModel.kt
++++ b/app/src/main/kotlin/com/jarvis/android/feature/chat/ChatViewModel.kt
+@@ -4,15 +4,10 @@ import androidx.lifecycle.ViewModel
+ import androidx.lifecycle.ViewModelProvider
+ import androidx.lifecycle.viewModelScope
+ import com.jarvis.android.core.AppContainer
+-import com.jarvis.android.core.ai.AiEngine
+-import com.jarvis.android.core.ai.AiResult
+-import com.jarvis.android.core.command.CommandProcessor
++import com.jarvis.android.core.ai.AiRouter
++import com.jarvis.android.core.ai.AiSource
+ import com.jarvis.android.core.command.Effect
+-import com.jarvis.android.core.command.PendingAction
+-import com.jarvis.android.core.command.Reply
+-import com.jarvis.android.core.command.ReplyKind
+ import com.jarvis.android.core.data.ChatRepository
+-import com.jarvis.android.core.persona.Persona
+ import com.jarvis.android.core.settings.SettingsStore
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.flow.MutableStateFlow
+@@ -22,19 +17,21 @@ import kotlinx.coroutines.flow.catch
+ import kotlinx.coroutines.flow.combine
+ import kotlinx.coroutines.flow.stateIn
+ import kotlinx.coroutines.launch
+-import kotlinx.coroutines.withTimeoutOrNull
+ 
++/**
++ * Camino de chat "clásico" (pantalla basada en Room).
++ * Usa el mismo [AiRouter] que la pantalla principal, así el origen de cada
++ * respuesta también queda guardado en `ChatMessage.kind`.
++ */
+ class ChatViewModel(
+     private val repository: ChatRepository,
+-    private val processor: CommandProcessor,
+-    private val aiEngine: AiEngine,
++    private val router: AiRouter,
+     private val settings: SettingsStore,
+ ) : ViewModel() {
+ 
+     private val thinking = MutableStateFlow(false)
+     private val error = MutableStateFlow<String?>(null)
+     private val addressAs = MutableStateFlow(settings.addressAs)
+-    private var pending: PendingAction? = null
+ 
+     private val messagesFlow = repository.observeMessages().catch {
+         error.value = "No pude leer el historial."
+@@ -64,25 +61,23 @@ class ChatViewModel(
+         viewModelScope.launch {
+             try {
+                 repository.addUserMessage(input)
+-                val persona = Persona(addressAs = addressAs.value)
+-                var reply: Reply = processor.process(input, persona, pending)
+-                pending = reply.pending
++                val history = repository.listMessages(20)
++                val result = router.route(input, history)
+ 
+-                if (reply.kind == ReplyKind.UNKNOWN) {
+-                    val ai = withTimeoutOrNull(AI_TIMEOUT_MS) {
+-                        aiEngine.generate(input, repository.recentTurns(10))
+-                    }
+-                    if (ai is AiResult.Success && ai.text.isNotBlank()) {
+-                        reply = reply.copy(text = ai.text, kind = ReplyKind.AI)
+-                    }
++                if (result.effect == Effect.CLEAR_HISTORY) {
++                    repository.clear()
++                    router.resetPending()
+                 }
+ 
+-                if (reply.effect == Effect.CLEAR_HISTORY) repository.clear()
+-                repository.addAssistantMessage(reply.text, reply.kind.name)
++                val reply = result.text.trim().ifBlank { "(sin respuesta)" }
++                repository.addAssistantMessage(reply, result.kind)
++                if (result.source == AiSource.ERROR) {
++                    error.value = reply
++                }
+             } catch (e: CancellationException) {
+                 throw e
+             } catch (e: Exception) {
+-                pending = null
++                router.resetPending()
+                 error.value = "Algo falló al procesar el mensaje. Probá de nuevo."
+             } finally {
+                 thinking.value = false
+@@ -93,7 +88,7 @@ class ChatViewModel(
+     fun clearHistory() {
+         viewModelScope.launch {
+             try {
+-                pending = null
++                router.resetPending()
+                 repository.clear()
+             } catch (e: CancellationException) {
+                 throw e
+@@ -116,7 +111,6 @@ class ChatViewModel(
+     private companion object {
+         const val MAX_INPUT = 1000
+         const val MAX_ADDRESS = 30
+-        const val AI_TIMEOUT_MS = 10_000L
+     }
+ }
+ 
+@@ -128,8 +122,7 @@ class ChatViewModelFactory(private val container: AppContainer) : ViewModelProvi
+         }
+         return ChatViewModel(
+             container.chatRepository,
+-            container.commandProcessor,
+-            container.aiEngine,
++            container.aiRouter,
+             container.settings,
+         ) as T
+     }
+diff --git a/app/src/main/kotlin/com/jarvis/android/feature/settings/SettingsScreen.kt b/app/src/main/kotlin/com/jarvis/android/feature/settings/SettingsScreen.kt
+index c842b3a..9fb38ff 100644
+--- a/app/src/main/kotlin/com/jarvis/android/feature/settings/SettingsScreen.kt
++++ b/app/src/main/kotlin/com/jarvis/android/feature/settings/SettingsScreen.kt
+@@ -2,41 +2,271 @@ package com.jarvis.android.feature.settings
+ 
+ import androidx.compose.foundation.layout.*
+ import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.text.KeyboardOptions
+ import androidx.compose.foundation.verticalScroll
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.filled.Visibility
++import androidx.compose.material.icons.filled.VisibilityOff
+ import androidx.compose.material3.*
+ import androidx.compose.runtime.*
+ import androidx.compose.ui.Modifier
++import androidx.compose.ui.text.input.KeyboardType
++import androidx.compose.ui.text.input.PasswordVisualTransformation
++import androidx.compose.ui.text.input.VisualTransformation
+ import androidx.compose.ui.unit.dp
++import com.jarvis.android.core.settings.CloudKey
++import com.jarvis.android.core.voice.ElevenLabsVoices
++import com.jarvis.android.feature.JarvisUiState
+ 
++@OptIn(ExperimentalMaterial3Api::class)
+ @Composable
+ fun SettingsScreen(
+-    useLlm: Boolean,
++    ui: JarvisUiState,
++    systemInfo: String,
+     onUseLlm: (Boolean) -> Unit,
++    onUseCloudMode: (Boolean) -> Unit,
++    onVoiceEnabled: (Boolean) -> Unit,
++    onUseCloudVoice: (Boolean) -> Unit,
++    onCloudKey: (CloudKey, String) -> Unit,
++    onElevenLabsKey: (String) -> Unit,
++    onElevenLabsVoice: (String) -> Unit,
++    onAddressAs: (String) -> Unit,
+     onClearChat: () -> Unit,
+-    systemInfo: String,
++    onRefreshVoice: () -> Unit,
+ ) {
+-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
++    LaunchedEffect(Unit) { onRefreshVoice() }
++
++    Column(
++        Modifier
++            .fillMaxSize()
++            .verticalScroll(rememberScrollState())
++            .padding(12.dp),
++        verticalArrangement = Arrangement.spacedBy(10.dp),
++    ) {
+         Text("Ajustes", style = MaterialTheme.typography.titleMedium)
+-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+-            Column(Modifier.weight(1f)) {
+-                Text("Usar modelo LLM para chat")
+-                Text("Si está apagado, Jarvis responde solo con comandos locales (sin modelo).", style = MaterialTheme.typography.bodySmall)
++
++        // ---------- Identidad ----------
++        Text("Identidad", style = MaterialTheme.typography.titleSmall)
++        OutlinedTextField(
++            value = ui.addressAs,
++            onValueChange = onAddressAs,
++            label = { Text("¿Cómo te llamo?") },
++            placeholder = { Text("Ej.: señor, Leo, jefe…") },
++            singleLine = true,
++            modifier = Modifier.fillMaxWidth(),
++        )
++
++        HorizontalDivider()
++
++        // ---------- Modelo local ----------
++        Text("Modelo local", style = MaterialTheme.typography.titleSmall)
++        SwitchRow(
++            title = "Usar modelo LLM para chat",
++            subtitle = "Si está apagado, Jarvis responde solo con comandos locales (sin modelo).",
++            checked = ui.useLlm,
++            onCheckedChange = onUseLlm,
++        )
++
++        HorizontalDivider()
++
++        // ---------- Modo híbrido / nube ----------
++        Text("Modo híbrido (nube gratuita)", style = MaterialTheme.typography.titleSmall)
++        SwitchRow(
++            title = "Modo Nube",
++            subtitle = "Manda primero a la nube lo que no sea un comando. Si falla, intenta el dispositivo.",
++            checked = ui.useCloudMode,
++            onCheckedChange = onUseCloudMode,
++        )
++        Text(
++            if (ui.configuredCloudProviders.isEmpty()) {
++                "No hay proveedores configurados. Pegá al menos una API Key gratuita abajo."
++            } else {
++                "Proveedores listos (en orden): ${ui.configuredCloudProviders.joinToString(" → ")}."
++            },
++            style = MaterialTheme.typography.bodySmall,
++            color = if (ui.configuredCloudProviders.isEmpty()) {
++                MaterialTheme.colorScheme.error
++            } else {
++                MaterialTheme.colorScheme.primary
++            },
++        )
++
++        Text(
++            "Las respuestas de la nube usan proveedores gratuitos compatibles con OpenAI. " +
++                "Si uno devuelve 429/402, Jarvis salta al siguiente automáticamente.",
++            style = MaterialTheme.typography.bodySmall,
++        )
++
++        CloudKey.entries.forEach { key ->
++            SecretField(
++                label = key.label,
++                value = ui.cloudKeys[key].orEmpty(),
++                onValueChange = { onCloudKey(key, it) },
++            )
++        }
++        Text(
++            "Claves gratis: openrouter.ai/keys · console.groq.com/keys · " +
++                "huggingface.co/settings/tokens · platform.moonshot.ai · open.bigmodel.cn",
++            style = MaterialTheme.typography.bodySmall,
++        )
++
++        HorizontalDivider()
++
++        // ---------- Voz ----------
++        Text("Voz", style = MaterialTheme.typography.titleSmall)
++        SwitchRow(
++            title = "Leer las respuestas en voz alta",
++            subtitle = "Apagado = Jarvis responde solo por texto.",
++            checked = ui.voiceEnabled,
++            onCheckedChange = onVoiceEnabled,
++        )
++        SwitchRow(
++            title = "Voz en la nube (ElevenLabs)",
++            subtitle = "Más natural. Si no hay red, cuota o API Key, se usa el TTS de Android.",
++            checked = ui.useCloudVoice,
++            onCheckedChange = onUseCloudVoice,
++        )
++
++        SecretField(
++            label = "API Key de ElevenLabs (elevenlabs.io → Profile → API Keys)",
++            value = ui.elevenLabsApiKey,
++            onValueChange = onElevenLabsKey,
++        )
++
++        var voiceMenuExpanded by remember { mutableStateOf(false) }
++        ExposedDropdownMenuBox(
++            expanded = voiceMenuExpanded,
++            onExpandedChange = { voiceMenuExpanded = it },
++            modifier = Modifier.fillMaxWidth(),
++        ) {
++            OutlinedTextField(
++                value = ElevenLabsVoices.labelFor(ui.elevenLabsVoiceId),
++                onValueChange = {},
++                readOnly = true,
++                label = { Text("Voz de ElevenLabs") },
++                trailingIcon = {
++                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = voiceMenuExpanded)
++                },
++                modifier = Modifier
++                    .menuAnchor()
++                    .fillMaxWidth(),
++            )
++            ExposedDropdownMenu(
++                expanded = voiceMenuExpanded,
++                onDismissRequest = { voiceMenuExpanded = false },
++            ) {
++                ElevenLabsVoices.options.forEach { option ->
++                    DropdownMenuItem(
++                        text = { Text(option.label) },
++                        onClick = {
++                            onElevenLabsVoice(option.id)
++                            voiceMenuExpanded = false
++                        },
++                    )
++                }
+             }
+-            Switch(checked = useLlm, onCheckedChange = onUseLlm)
+         }
++
++        OutlinedTextField(
++            value = ui.elevenLabsVoiceId,
++            onValueChange = onElevenLabsVoice,
++            label = { Text("voice_id personalizado (opcional)") },
++            singleLine = true,
++            modifier = Modifier.fillMaxWidth(),
++        )
++
++        if (ui.elevenLabsQuota.isNotBlank()) {
++            Text(ui.elevenLabsQuota, style = MaterialTheme.typography.bodySmall)
++        }
++        if (ui.useCloudVoice && ui.elevenLabsRemaining in 1 until 1_000) {
++            Text(
++                "⚠ Quedan ${ui.elevenLabsRemaining} caracteres gratuitos este mes. " +
++                    "Cuando se agoten, Jarvis usará la voz del sistema.",
++                style = MaterialTheme.typography.bodySmall,
++                color = MaterialTheme.colorScheme.error,
++            )
++        } else if (ui.useCloudVoice && ui.elevenLabsRemaining <= 0) {
++            Text(
++                "⚠ Límite gratuito de ElevenLabs alcanzado este mes. Se usará la voz del sistema.",
++                style = MaterialTheme.typography.bodySmall,
++                color = MaterialTheme.colorScheme.error,
++            )
++        }
++
++        Text(
++            "La cuota gratuita de ElevenLabs es de 10.000 caracteres por mes. " +
++                "El contador es local y aproximado; ElevenLabs también lleva su propio control.",
++            style = MaterialTheme.typography.bodySmall,
++        )
++
++        HorizontalDivider()
++
+         Button(onClick = onClearChat) { Text("Borrar chat") }
++
+         HorizontalDivider()
+         Text("Info del motor nativo", style = MaterialTheme.typography.titleSmall)
+         Text(systemInfo, style = MaterialTheme.typography.bodySmall)
++
+         HorizontalDivider()
+         Text("Honestidad / límites", style = MaterialTheme.typography.titleSmall)
+         Text(
+-            "• Inferencia 100% en el teléfono (llama.cpp + GGUF). No usa servidor.\n" +
+-            "• La primera respuesta puede tardar: la carga del modelo es pesada en CPU móvil.\n" +
+-            "• Modelos grandes (1.5B) pueden fallar por RAM en dispositivos de 4 GB.\n" +
+-            "• STT/TTS dependen de los servicios del sistema Android instalados.\n" +
+-            "• Esta build no fue probada en tu Redmi 14C desde este entorno.",
+-            style = MaterialTheme.typography.bodySmall
++            "• Sin Modo Nube, la inferencia es 100% local (llama.cpp + GGUF).\n" +
++                "• Con Modo Nube, el texto de la consulta viaja al proveedor elegido. No se envían claves a otros proveedores.\n" +
++                "• La primera respuesta local puede tardar: cargar el modelo es pesado en CPU móvil.\n" +
++                "• Modelos grandes (1.5B) pueden fallar por RAM en dispositivos de 4 GB.\n" +
++                "• La voz en la nube usa ElevenLabs; si falla, se usa el TTS del sistema Android.\n" +
++                "• Las claves se guardan en las preferencias privadas de esta app. Para producción conviene usar Keystore.\n" +
++                "• El wake word es un scaffold: todavía no escucha en segundo plano.",
++            style = MaterialTheme.typography.bodySmall,
+         )
+     }
+ }
++
++@Composable
++private fun SwitchRow(
++    title: String,
++    subtitle: String,
++    checked: Boolean,
++    onCheckedChange: (Boolean) -> Unit,
++) {
++    Row(
++        Modifier.fillMaxWidth(),
++        horizontalArrangement = Arrangement.SpaceBetween,
++    ) {
++        Column(Modifier.weight(1f)) {
++            Text(title)
++            Text(subtitle, style = MaterialTheme.typography.bodySmall)
++        }
++        Switch(checked = checked, onCheckedChange = onCheckedChange)
++    }
++}
++
++@Composable
++private fun SecretField(
++    label: String,
++    value: String,
++    onValueChange: (String) -> Unit,
++) {
++    var visible by remember { mutableStateOf(false) }
++    OutlinedTextField(
++        value = value,
++        onValueChange = onValueChange,
++        label = { Text(label) },
++        singleLine = true,
++        visualTransformation = if (visible) {
++            VisualTransformation.None
++        } else {
++            PasswordVisualTransformation()
++        },
++        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
++        trailingIcon = {
++            IconButton(onClick = { visible = !visible }) {
++                Icon(
++                    if (visible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
++                    contentDescription = if (visible) "Ocultar clave" else "Mostrar clave",
++                )
++            }
++        },
++        modifier = Modifier.fillMaxWidth(),
++    )
++}
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index 4d7a69c..be3161c 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -6,6 +6,9 @@ lifecycle = "2.8.7"
+ activityCompose = "1.9.3"
+ composeBom = "2024.12.01"
+ coroutines = "1.9.0"
++retrofit = "2.11.0"
++okhttp = "4.12.0"
++gson = "2.11.0"
+ junit = "4.13.2"
+ androidxTestExt = "1.2.1"
+ espresso = "3.6.1"
+@@ -26,6 +29,10 @@ androidx-compose-ui-test-junit4 = { module = "androidx.compose.ui:ui-test-junit4
+ androidx-compose-material3 = { module = "androidx.compose.material3:material3" }
+ androidx-compose-material-icons-extended = { module = "androidx.compose.material:material-icons-extended" }
+ kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
++retrofit = { module = "com.squareup.retrofit2:retrofit", version.ref = "retrofit" }
++retrofit-converter-gson = { module = "com.squareup.retrofit2:converter-gson", version.ref = "retrofit" }
++okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
++gson = { module = "com.google.code.gson:gson", version.ref = "gson" }
+ junit = { module = "junit:junit", version.ref = "junit" }
+ androidx-test-ext-junit = { module = "androidx.test.ext:junit", version.ref = "androidxTestExt" }
+ androidx-test-espresso-core = { module = "androidx.test.espresso:espresso-core", version.ref = "espresso" }

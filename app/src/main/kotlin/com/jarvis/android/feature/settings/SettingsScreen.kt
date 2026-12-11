@@ -1,0 +1,244 @@
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import com.jarvis.android.core.settings.CloudKey
+import com.jarvis.android.core.voice.ElevenLabsVoices
+import com.jarvis.android.feature.JarvisUiState
+@OptIn(ExperimentalMaterial3Api::class)
+    ui: JarvisUiState,
+    systemInfo: String,
+    onUseCloudMode: (Boolean) -> Unit,
+    onVoiceEnabled: (Boolean) -> Unit,
+    onUseCloudVoice: (Boolean) -> Unit,
+    onCloudKey: (CloudKey, String) -> Unit,
+    onElevenLabsKey: (String) -> Unit,
+    onElevenLabsVoice: (String) -> Unit,
+    onAddressAs: (String) -> Unit,
+    onRefreshVoice: () -> Unit,
+    LaunchedEffect(Unit) { onRefreshVoice() }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+
+        // ---------- Identidad ----------
+        Text("Identidad", style = MaterialTheme.typography.titleSmall)
+        OutlinedTextField(
+            value = ui.addressAs,
+            onValueChange = onAddressAs,
+            label = { Text("¿Cómo te llamo?") },
+            placeholder = { Text("Ej.: señor, Leo, jefe…") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        HorizontalDivider()
+
+        // ---------- Modelo local ----------
+        Text("Modelo local", style = MaterialTheme.typography.titleSmall)
+        SwitchRow(
+            title = "Usar modelo LLM para chat",
+            subtitle = "Si está apagado, Jarvis responde solo con comandos locales (sin modelo).",
+            checked = ui.useLlm,
+            onCheckedChange = onUseLlm,
+        )
+
+        HorizontalDivider()
+
+        // ---------- Modo híbrido / nube ----------
+        Text("Modo híbrido (nube gratuita)", style = MaterialTheme.typography.titleSmall)
+        SwitchRow(
+            title = "Modo Nube",
+            subtitle = "Manda primero a la nube lo que no sea un comando. Si falla, intenta el dispositivo.",
+            checked = ui.useCloudMode,
+            onCheckedChange = onUseCloudMode,
+        )
+        Text(
+            if (ui.configuredCloudProviders.isEmpty()) {
+                "No hay proveedores configurados. Pegá al menos una API Key gratuita abajo."
+            } else {
+                "Proveedores listos (en orden): ${ui.configuredCloudProviders.joinToString(" → ")}."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = if (ui.configuredCloudProviders.isEmpty()) {
+                MaterialTheme.colorScheme.error
+            } else {
+                MaterialTheme.colorScheme.primary
+            },
+        )
+
+        Text(
+            "Las respuestas de la nube usan proveedores gratuitos compatibles con OpenAI. " +
+                "Si uno devuelve 429/402, Jarvis salta al siguiente automáticamente.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        CloudKey.entries.forEach { key ->
+            SecretField(
+                label = key.label,
+                value = ui.cloudKeys[key].orEmpty(),
+                onValueChange = { onCloudKey(key, it) },
+            )
+        }
+        Text(
+            "Claves gratis: openrouter.ai/keys · console.groq.com/keys · " +
+                "huggingface.co/settings/tokens · platform.moonshot.ai · open.bigmodel.cn",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        HorizontalDivider()
+
+        // ---------- Voz ----------
+        Text("Voz", style = MaterialTheme.typography.titleSmall)
+        SwitchRow(
+            title = "Leer las respuestas en voz alta",
+            subtitle = "Apagado = Jarvis responde solo por texto.",
+            checked = ui.voiceEnabled,
+            onCheckedChange = onVoiceEnabled,
+        )
+        SwitchRow(
+            title = "Voz en la nube (ElevenLabs)",
+            subtitle = "Más natural. Si no hay red, cuota o API Key, se usa el TTS de Android.",
+            checked = ui.useCloudVoice,
+            onCheckedChange = onUseCloudVoice,
+        )
+
+        SecretField(
+            label = "API Key de ElevenLabs (elevenlabs.io → Profile → API Keys)",
+            value = ui.elevenLabsApiKey,
+            onValueChange = onElevenLabsKey,
+        )
+
+        var voiceMenuExpanded by remember { mutableStateOf(false) }
+        ExposedDropdownMenuBox(
+            expanded = voiceMenuExpanded,
+            onExpandedChange = { voiceMenuExpanded = it },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            OutlinedTextField(
+                value = ElevenLabsVoices.labelFor(ui.elevenLabsVoiceId),
+                onValueChange = {},
+                readOnly = true,
+                label = { Text("Voz de ElevenLabs") },
+                trailingIcon = {
+                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = voiceMenuExpanded)
+                },
+                modifier = Modifier
+                    .menuAnchor()
+                    .fillMaxWidth(),
+            )
+            ExposedDropdownMenu(
+                expanded = voiceMenuExpanded,
+                onDismissRequest = { voiceMenuExpanded = false },
+            ) {
+                ElevenLabsVoices.options.forEach { option ->
+                    DropdownMenuItem(
+                        text = { Text(option.label) },
+                        onClick = {
+                            onElevenLabsVoice(option.id)
+                            voiceMenuExpanded = false
+                        },
+                    )
+                }
+
+        OutlinedTextField(
+            value = ui.elevenLabsVoiceId,
+            onValueChange = onElevenLabsVoice,
+            label = { Text("voice_id personalizado (opcional)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        if (ui.elevenLabsQuota.isNotBlank()) {
+            Text(ui.elevenLabsQuota, style = MaterialTheme.typography.bodySmall)
+        }
+        if (ui.useCloudVoice && ui.elevenLabsRemaining in 1 until 1_000) {
+            Text(
+                "⚠ Quedan ${ui.elevenLabsRemaining} caracteres gratuitos este mes. " +
+                    "Cuando se agoten, Jarvis usará la voz del sistema.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        } else if (ui.useCloudVoice && ui.elevenLabsRemaining <= 0) {
+            Text(
+                "⚠ Límite gratuito de ElevenLabs alcanzado este mes. Se usará la voz del sistema.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+
+        Text(
+            "La cuota gratuita de ElevenLabs es de 10.000 caracteres por mes. " +
+                "El contador es local y aproximado; ElevenLabs también lleva su propio control.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        HorizontalDivider()
+
+
+
+            "• Sin Modo Nube, la inferencia es 100% local (llama.cpp + GGUF).\n" +
+                "• Con Modo Nube, el texto de la consulta viaja al proveedor elegido. No se envían claves a otros proveedores.\n" +
+                "• La primera respuesta local puede tardar: cargar el modelo es pesado en CPU móvil.\n" +
+                "• Modelos grandes (1.5B) pueden fallar por RAM en dispositivos de 4 GB.\n" +
+                "• La voz en la nube usa ElevenLabs; si falla, se usa el TTS del sistema Android.\n" +
+                "• Las claves se guardan en las preferencias privadas de esta app. Para producción conviene usar Keystore.\n" +
+                "• El wake word es un scaffold: todavía no escucha en segundo plano.",
+            style = MaterialTheme.typography.bodySmall,
+
+@Composable
+private fun SwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun SecretField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+) {
+    var visible by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        visualTransformation = if (visible) {
+            VisualTransformation.None
+        } else {
+            PasswordVisualTransformation()
+        },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        trailingIcon = {
+            IconButton(onClick = { visible = !visible }) {
+                Icon(
+                    if (visible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                    contentDescription = if (visible) "Ocultar clave" else "Mostrar clave",
+                )
+            }
+        },
+        modifier = Modifier.fillMaxWidth(),
+    )
+}

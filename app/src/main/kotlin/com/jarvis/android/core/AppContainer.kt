@@ -1,21 +1,15 @@
-package com.jarvis.android.core
+import com.jarvis.android.core.ai.AiRouter
+import com.jarvis.android.core.ai.CloudAiEngine
+import com.jarvis.android.core.voice.CloudVoiceEngine
+    val cloudAiEngine = CloudAiEngine(settings)
+    val aiRouter = AiRouter(
+        settings = settings,
+        commandProcessor = commandProcessor,
+        agentRouter = agentRouter,
+        localJarvis = localJarvis,
+        cloudAiEngine = cloudAiEngine,
+    )
 
-import android.content.Context
-import com.jarvis.android.core.ai.AiEngine
-import com.jarvis.android.core.ai.UnavailableAiEngine
-import com.jarvis.android.core.command.CommandProcessor
-import com.jarvis.android.core.data.ChatRepository
-import com.jarvis.android.core.data.JarvisDatabase
-import com.jarvis.android.core.settings.SettingsStore
-import com.jarvis.android.core.settings.SharedPrefsSettingsStore
-
-/** Inyección manual sencilla (sin Hilt, a propósito). */
-class AppContainer(context: Context) {
-    private val appContext = context.applicationContext
-    private val database: JarvisDatabase by lazy { JarvisDatabase.create(appContext) }
-
-    val chatRepository: ChatRepository by lazy { ChatRepository(database.chatDao()) }
-    val commandProcessor: CommandProcessor = CommandProcessor()
-    val aiEngine: AiEngine = UnavailableAiEngine
-    val settings: SettingsStore by lazy { SharedPrefsSettingsStore(appContext) }
-}
+    /** Adaptador para pantallas antiguas que solo conocen [AiEngine]. */
+    val aiEngine: AiEngine = cloudAiEngine
+    val cloudVoiceEngine = CloudVoiceEngine(appContext, settings, voice)
