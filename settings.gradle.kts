@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "Jarvis-personal"
 include(":app")
-include(":llama")
+// include(":llama")
