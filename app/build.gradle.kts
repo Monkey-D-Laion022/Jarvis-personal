@@ -43,7 +43,7 @@ android {
 }
 
 dependencies {
-    implementation(project(":llama"))
+    // implementation(project(":llama")) // Desactivado temporalmente
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
