@@ -41,16 +41,6 @@ data class AiRouteResult(
 
 /**
  * Enrutador híbrido de Jarvis.
- *
- * Prioridades:
- *  1. Comandos/herramientas locales (hora, fecha, batería, calculadora, notas, memoria).
- *  2. Si el usuario activó "Modo Nube" o la consulta es compleja: nube primero.
- *  3. Si el modelo local está cargado y la consulta es simple: dispositivo primero.
- *  4. Si el local falla, tarda demasiado o devuelve una respuesta inválida: nube.
- *  5. Si la nube falla: se intenta cargar/ejecutar el local como último recurso.
- *
- * Nunca inventa acciones: los límites del dispositivo se responden localmente
- * cuando no hay ningún motor de IA disponible.
  */
 class AiRouter(
     private val settings: SettingsStore,
@@ -72,7 +62,7 @@ class AiRouter(
             return@withLock AiRouteResult.error("Decime algo y te ayudo.")
         }
 
-        // 1. Comandos conversacionales deterministas (hora, calculadora, borrar historial…).
+        // 1. Comandos conversacionales deterministas.
         val command = commandProcessor.process(
             rawInput = input,
             persona = Persona(addressAs = settings.addressAs),
@@ -84,8 +74,6 @@ class AiRouter(
         when (command.kind) {
             ReplyKind.UNKNOWN -> Unit
             ReplyKind.LIMITATION -> {
-                // "No puedo controlar luces" etc. Se usa como último recurso si la
-                // nube o el modelo local tampoco pueden responder.
                 limitationFallback = AiRouteResult(
                     text = command.text,
                     source = AiSource.DEVICE_COMMAND,
@@ -100,7 +88,7 @@ class AiRouter(
             )
         }
 
-        // 2. Herramientas locales del dispositivo: batería, notas, memoria, etc.
+        // 2. Herramientas locales del dispositivo.
         agentRouter.tryHandleLocally(input)?.let { toolResult ->
             return@withLock AiRouteResult(
                 text = toolResult,
@@ -131,7 +119,7 @@ class AiRouter(
             }
         }
 
-        // 4. Local si ya está cargado y el usuario permite LLM.
+        // 4. Local si ya está cargado.
         if (!localTried && localLoaded) {
             localTried = true
             val local = tryLocal(input, history, onLocalDelta)
@@ -154,7 +142,7 @@ class AiRouter(
             }
         }
 
-        // 6. Último recurso: cargar el modelo local aunque no estuviera en memoria.
+        // 6. Último recurso: cargar el modelo local.
         if (!localTried && settings.useLlmForChat) {
             localTried = true
             val local = tryLocal(input, history, onLocalDelta)
@@ -167,8 +155,6 @@ class AiRouter(
             }
         }
 
-        // 7. Si era una consulta con límite local ("luces", "calendario"), esa
-        //    respuesta honesta es mejor que un error genérico.
         limitationFallback?.let { return@withLock it }
 
         val detail = lastCloudError?.takeIf { it.isNotBlank() }
@@ -180,7 +166,6 @@ class AiRouter(
         )
     }
 
-    /** Limpia confirmaciones pendientes al borrar el historial. */
     fun resetPending() {
         pending = null
     }
@@ -196,7 +181,6 @@ class AiRouter(
     ): String? {
         if (!settings.useLlmForChat) return null
 
-        // La carga del GGUF tiene su propio presupuesto; la generación, otro.
         if (!localJarvis.isModelLoaded()) {
             val loaded = withTimeoutOrNull(settings.localModelLoadTimeoutMs) {
                 localJarvis.ensureModelLoaded().isSuccess
@@ -245,7 +229,6 @@ class AiRouter(
         provider = cloud.provider,
     )
 
-    /** Evita que el mensaje actual se duplique en el prompt local. */
     private fun historyWithoutCurrent(
         prompt: String,
         history: List<ChatMessage>,
@@ -264,10 +247,6 @@ class AiRouter(
         return COMPLEX_KEYWORDS.any { lower.contains(it) }
     }
 
-    /**
-     * LocalJarvis emite mensajes de error como texto en vez de lanzar excepción.
-     * Se detectan para poder hacer fallback a la nube.
-     */
     private fun looksLikeLocalFailure(text: String): Boolean =
         failurePrefixes.any { text.startsWith(it) }
 
@@ -284,28 +263,10 @@ class AiRouter(
         )
 
         val COMPLEX_KEYWORDS = listOf(
-            "explica",
-            "explícame",
-            "explícame",
-            "analiza",
-            "compara",
-            "razona",
-            "por qué",
-            "porque",
-            "cómo funciona",
-            "como funciona",
-            "escribe",
-            "redacta",
-            "resume",
-            "resumen",
-            "traduce",
-            "código",
-            "codigo",
-            "plan",
-            "estrategia",
-            "historia",
-            "filosofía",
-            "filosofia",
+            "explica", "explícame", "explícame", "analiza", "compara", "razona",
+            "por qué", "porque", "cómo funciona", "como funciona", "escribe",
+            "redacta", "resume", "resumen", "traduce", "código", "codigo",
+            "plan", "estrategia", "historia", "filosofía", "filosofia",
             "consecuencias",
         )
     }
