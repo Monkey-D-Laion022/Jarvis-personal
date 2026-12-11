@@ -19,14 +19,6 @@ jobs:
         run: |
           git clone --depth 1 --branch v1.1.1 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
           
-      - name: Aceptar licencias e instalar NDK/CMake
-        run: |
-          export ANDROID_SDK_ROOT=$ANDROID_HOME
-          export PATH=$PATH:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/tools/bin
-          yes | sdkmanager --licenses || true
-          sdkmanager "ndk;29.0.13113456" "cmake;3.31.6"
-          
-      # Forzamos Gradle 8.13 en el sistema (sin usar el wrapper roto)
       - name: Instalar Gradle 8.13
         uses: gradle/actions/setup-gradle@v3
         with:
