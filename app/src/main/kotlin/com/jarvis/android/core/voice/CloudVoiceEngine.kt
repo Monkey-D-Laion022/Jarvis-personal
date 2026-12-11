@@ -32,16 +32,6 @@ data class VoicePlaybackResult(
     val warning: String? = null,
 )
 
-/**
- * Voz en la nube con fallback nativo.
- *
- * - ElevenLabs genera un MP3 y se reproduce con [MediaPlayer].
- * - Si no hay API Key, no hay red, se agotó la cuota gratuita de 10.000
- *   caracteres/mes o la reproducción falla, se usa el TTS de Android
- *   ([VoiceController]).
- * - El contador de cuota es local y aproximado: sirve para avisar, no para
- *   garantizar el saldo real de ElevenLabs.
- */
 class CloudVoiceEngine(
     private val context: Context,
     private val settings: SettingsStore,
@@ -61,10 +51,6 @@ class CloudVoiceEngine(
         .build()
         .create(ElevenLabsApi::class.java)
 
-    /**
-     * Habla sin bloquear al llamador. Cancela cualquier reproducción anterior.
-     * [onFinished] se invoca en el hilo principal.
-     */
     fun speak(text: String, onFinished: ((VoicePlaybackResult) -> Unit)? = null) {
         val clean = text.trim()
         if (clean.isBlank() || !settings.voiceEnabled) return
@@ -85,7 +71,6 @@ class CloudVoiceEngine(
         nativeVoice.stopSpeaking()
     }
 
-    /** Estado legible para mostrar en Ajustes. */
     fun quotaStatus(): String {
         if (!settings.useCloudVoice) return "Voz nube desactivada · se usa el TTS de Android."
         if (settings.elevenLabsApiKey.isBlank()) {
@@ -97,7 +82,6 @@ class CloudVoiceEngine(
             "este mes · quedan $remaining."
     }
 
-    /** Aviso si estamos cerca del límite gratuito (o ya lo pasamos). */
     fun quotaWarning(): String? {
         if (!settings.useCloudVoice) return null
         if (settings.elevenLabsApiKey.isBlank()) {
@@ -138,7 +122,6 @@ class CloudVoiceEngine(
             )
         }
 
-        // No mandamos más de lo que queda de cuota ni textos gigantes.
         val toSpeak = text.take(minOf(MAX_CHARS_PER_REQUEST, remaining))
         val remainingAfter = (remaining - toSpeak.length).coerceAtLeast(0)
         val warning = when {
@@ -256,7 +239,6 @@ class CloudVoiceEngine(
         runCatching { player?.stop() }
         runCatching { player?.release() }
         player = null
-        // El MP3 temporal se borra también al detener o cancelar una reproducción.
         currentFile?.delete()
         currentFile = null
     }
