@@ -36,7 +36,7 @@ fun ChatScreen(
     LaunchedEffect(messages.size, messages.lastOrNull()?.text) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
     }
-    Column(modifier.fillMaxSize()) {
+    Column(modifier.fillMaxSize().imePadding()) {
         Text(
             status,
             style = MaterialTheme.typography.labelSmall,

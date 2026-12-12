@@ -20,7 +20,7 @@ class ToolRegistry(
     private val context: Context,
     private val memory: MemoryRepository,
 ) {
-    fun execute(call: ToolCall): String = when (call.name) {
+    suspend fun execute(call: ToolCall): String = when (call.name) {
         "get_time" -> {
             val now = Date()
             val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())

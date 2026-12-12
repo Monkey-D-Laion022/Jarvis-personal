@@ -2,7 +2,7 @@ package com.jarvis.android.core.agent
 
 class AgentRouter(private val tools: ToolRegistry) {
 
-    fun tryHandleLocally(text: String): String? {
+    suspend fun tryHandleLocally(text: String): String? {
         val t = text.lowercase().trim()
         return when {
             Regex("""\b(qué hora|que hora|hora es|hora actual)\b""").containsMatchIn(t) ->
@@ -27,7 +27,7 @@ class AgentRouter(private val tools: ToolRegistry) {
         }
     }
 
-    fun handleToolCall(text: String): String? {
+    suspend fun handleToolCall(text: String): String? {
         val regex = Regex("""\[\[tool:([a-zA-Z0-9_]+)\|(\{.*?\})\]\]""")
         val match = regex.find(text) ?: return null
         val name = match.groupValues[1]

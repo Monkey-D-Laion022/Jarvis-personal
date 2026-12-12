@@ -11,7 +11,7 @@ abstract class JarvisDatabase : RoomDatabase() {
 
     companion object {
         fun create(context: Context): JarvisDatabase =
-            Room.databaseBuilder(context.applicationContext, JarvisDatabase::class.java, "jarvis.db")
+            Room.databaseBuilder(context.applicationContext, JarvisDatabase::class.java, "jarvis_chat.db")
                 .build()
     }
 }

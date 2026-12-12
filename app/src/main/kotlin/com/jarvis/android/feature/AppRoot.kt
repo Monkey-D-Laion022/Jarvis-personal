@@ -1,5 +1,6 @@
 package com.jarvis.android.feature
 
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
@@ -69,7 +70,7 @@ fun AppRoot(vm: JarvisViewModel = viewModel()) {
                 onSend = { vm.send() },
                 onStop = vm::stop,
                 onMic = vm::startListening,
-                modifier = Modifier.padding(padding),
+                modifier = Modifier.padding(padding).consumeWindowInsets(padding),
             )
             1 -> ModelsScreen(
                 models = ui.models,
@@ -83,7 +84,7 @@ fun AppRoot(vm: JarvisViewModel = viewModel()) {
                 onDelete = vm::deleteModel,
                 onLoad = vm::loadSelectedModel,
                 onUnload = vm::unloadModel,
-                modifier = Modifier.padding(padding),
+                modifier = Modifier.padding(padding).consumeWindowInsets(padding),
             )
             2 -> MemoryScreen(
                 memories = ui.memories,
@@ -91,7 +92,7 @@ fun AppRoot(vm: JarvisViewModel = viewModel()) {
                 onSaveMemory = vm::saveMemory,
                 onSaveNote = vm::saveNote,
                 onRefresh = vm::refreshMemory,
-                modifier = Modifier.padding(padding),
+                modifier = Modifier.padding(padding).consumeWindowInsets(padding),
             )
             3 -> SettingsScreen(
                 ui = ui,
@@ -113,7 +114,7 @@ fun AppRoot(vm: JarvisViewModel = viewModel()) {
                 onAddressAs = vm::setAddressAs,
                 onClearChat = vm::clearChat,
                 onRefreshVoice = vm::refreshVoiceState,
-                modifier = Modifier.padding(padding),
+                modifier = Modifier.padding(padding).consumeWindowInsets(padding),
             )
         }
     }
