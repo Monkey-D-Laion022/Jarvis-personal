@@ -31,7 +31,10 @@ Compose BOM 2024.12.01, Room 2.6.1, minSdk 29, compileSdk 36). Cada build roto m
 11. Formato de entrega: UN ZIP llamado jarvis-port.zip, rutas desde la raíz del repo (app/..., docs/...),
     SIN carpeta contenedora, menos de 25 MB, sin binarios y sin tocar .github (el workflow no puede modificarlo).
     Yo lo subo al repo, corro "1 - Descomprimir ZIP" y después "2 - Build APK".
-12. Si el build falla, te pego las primeras líneas `e:`. Corregí SOLO eso y buscá el mismo error en otros archivos.
+12. Las APIs EXPERIMENTALES de Compose (TopAppBar, ExposedDropdownMenuBox, ModalBottomSheet, DatePicker, FlowRow,
+    combinedClickable, stickyHeader, etc.) son ERROR de compilación sin `@OptIn(ExperimentalMaterial3Api::class)`
+    (o ExperimentalFoundationApi / ExperimentalLayoutApi) en la función Y su import. Revisalo en cada pantalla.
+13. Si el build falla, te pego las primeras líneas `e:`. Corregí SOLO eso y buscá el mismo error en otros archivos.
 
 ## INVENTARIO vigente (package com.jarvis.android)
 - core.AppContainer(context): settings, db, memoryRepository, chatDatabase, chatRepository, modelRepository,

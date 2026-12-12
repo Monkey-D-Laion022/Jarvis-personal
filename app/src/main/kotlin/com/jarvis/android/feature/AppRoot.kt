@@ -7,6 +7,7 @@ import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -26,6 +27,7 @@ import com.jarvis.android.feature.memory.MemoryScreen
 import com.jarvis.android.feature.models.ModelsScreen
 import com.jarvis.android.feature.settings.SettingsScreen
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppRoot(vm: JarvisViewModel = viewModel()) {
     val ui by vm.ui.collectAsState()
