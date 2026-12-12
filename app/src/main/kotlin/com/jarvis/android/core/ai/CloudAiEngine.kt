@@ -196,7 +196,7 @@ class CloudAiEngine(
             id = CloudKey.OPENROUTER.name.lowercase(),
             displayName = "OpenRouter",
             endpoint = "https://openrouter.ai/api/v1/chat/completions",
-            model = "meta-llama/llama-3.3-70b-instruct:free",
+            model = "openrouter/free",
             apiKey = settings.apiKeyFor(CloudKey.OPENROUTER),
             extraHeaders = mapOf(
                 "HTTP-Referer" to "https://github.com/Monkey-D-Laion022/Jarvis-personal",
