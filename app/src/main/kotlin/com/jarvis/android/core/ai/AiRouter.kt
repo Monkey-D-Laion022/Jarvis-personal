@@ -1,5 +1,6 @@
 package com.jarvis.android.core.ai
 
+import com.jarvis.android.core.agent.AgentLoop
 import com.jarvis.android.core.agent.AgentRouter
 import com.jarvis.android.core.command.CommandProcessor
 import com.jarvis.android.core.command.Effect
@@ -29,6 +30,8 @@ data class AiRouteResult(
     val kind: String,
     val provider: String? = null,
     val effect: Effect? = null,
+    /** Cantidad de herramientas que ejecutó el agente en este turno. */
+    val agentSteps: Int = 0,
 ) {
     companion object {
         fun error(message: String): AiRouteResult = AiRouteResult(
@@ -48,6 +51,7 @@ class AiRouter(
     private val agentRouter: AgentRouter,
     private val localJarvis: LocalJarvis,
     private val cloudAiEngine: CloudAiEngine,
+    private val agentLoop: AgentLoop,
 ) {
     private val mutex = Mutex()
     private var pending: PendingAction? = null
@@ -101,11 +105,25 @@ class AiRouter(
         val cloudPreferred = settings.useCloudMode || isComplexQuery(input)
         val localLoaded = settings.useLlmForChat && localJarvis.isModelLoaded()
 
+        // 3. Modo agente: herramientas reales sobre la nube (F6).
+        if (settings.agentEnabled && cloudConfigured) {
+            val agent = tryAgent(input, history)
+            if (agent != null) {
+                return@withLock AiRouteResult(
+                    text = agent.text,
+                    source = AiSource.CLOUD,
+                    kind = cloudBadge(agent.provider, agent.model),
+                    provider = agent.provider,
+                    agentSteps = agent.steps.size,
+                )
+            }
+        }
+
         var cloudTried = false
         var localTried = false
         var lastCloudError: String? = null
 
-        // 3. Nube primero si el usuario la eligió o la consulta es compleja.
+        // 4. Nube primero si el usuario la eligió o la consulta es compleja.
         if (cloudPreferred) {
             if (cloudConfigured) {
                 cloudTried = true
@@ -161,8 +179,8 @@ class AiRouter(
             ?.let { " Detalle: $it" }
             .orEmpty()
         return@withLock AiRouteResult.error(
-            "No pude responder. Configurá una API Key en Ajustes para el Modo Nube, " +
-                "activá el modelo LLM o descargá un modelo local en la pestaña Modelos.$detail",
+            "No pude responder. Configurá una API Key en Ajustes → Proveedores de IA para el " +
+                "Modo Nube, activá el modelo LLM o descargá un modelo local en la pestaña Modelos.$detail",
         )
     }
 
@@ -222,12 +240,40 @@ class AiRouter(
         } ?: CloudAiResult.Failure("timeout total de la nube")
     }
 
-    private fun fromCloud(cloud: CloudAiResult.Success): AiRouteResult = AiRouteResult(
-        text = cloud.text,
-        source = AiSource.CLOUD,
-        kind = "AI_CLOUD:${cloud.provider}",
-        provider = cloud.provider,
-    )
+    private suspend fun tryAgent(
+        prompt: String,
+        history: List<ChatMessage>,
+    ): AgentLoop.Result? {
+        val turns = historyWithoutCurrent(prompt, history).map { message ->
+            ChatTurn(
+                fromUser = message.author == Author.USER,
+                text = message.text,
+            )
+        }
+        return withTimeoutOrNull(settings.cloudTimeoutMs * 2) {
+            agentLoop.run(prompt, turns) { agentPrompt, agentHistory, systemPrompt ->
+                cloudAiEngine.generateWithProvider(agentPrompt, agentHistory, systemPrompt)
+            }
+        }
+    }
+
+    private fun fromCloud(cloud: CloudAiResult.Success): AiRouteResult {
+        return AiRouteResult(
+            text = cloud.text,
+            source = AiSource.CLOUD,
+            kind = cloudBadge(cloud.provider, cloud.model),
+            provider = cloud.provider,
+        )
+    }
+
+    private fun cloudBadge(provider: String?, model: String?): String = buildString {
+        append("AI_CLOUD:")
+        append(provider.orEmpty().ifBlank { "proveedor" })
+        model?.takeIf { it.isNotBlank() }?.let { value ->
+            append('|')
+            append(value)
+        }
+    }
 
     private fun historyWithoutCurrent(
         prompt: String,

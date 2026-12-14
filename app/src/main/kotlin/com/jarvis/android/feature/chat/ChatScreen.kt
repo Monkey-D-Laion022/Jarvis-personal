@@ -143,8 +143,15 @@ private fun originOf(kind: String?): MessageOrigin? = when {
     kind == "ERROR" ->
         MessageOrigin("⚠ Error", OriginTone.ERROR)
     kind.startsWith("AI_CLOUD") -> {
-        val provider = kind.substringAfter(':', "").trim().ifBlank { "proveedor" }
-        MessageOrigin("☁ Nube · $provider", OriginTone.CLOUD)
+        val payload = kind.substringAfter(':', "").trim()
+        val provider = payload.substringBefore('|').trim().ifBlank { "proveedor" }
+        val model = payload.substringAfter('|', "").trim()
+        val label = if (model.isBlank()) {
+            "☁ Nube · $provider"
+        } else {
+            "☁ Nube · $provider · $model"
+        }
+        MessageOrigin(label, OriginTone.CLOUD)
     }
     else -> null
 }

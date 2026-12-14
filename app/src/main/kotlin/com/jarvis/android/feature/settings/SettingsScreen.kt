@@ -14,7 +14,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import com.jarvis.android.core.settings.CloudKey
 import com.jarvis.android.core.voice.ElevenLabsVoices
 import com.jarvis.android.feature.JarvisUiState
 
@@ -27,7 +26,10 @@ fun SettingsScreen(
     onUseCloudMode: (Boolean) -> Unit,
     onVoiceEnabled: (Boolean) -> Unit,
     onUseCloudVoice: (Boolean) -> Unit,
-    onCloudKey: (CloudKey, String) -> Unit,
+    onOpenProviders: () -> Unit,
+    onOpenHome: () -> Unit,
+    onOpenDevices: () -> Unit,
+    onAgentMode: (Boolean) -> Unit,
     onElevenLabsKey: (String) -> Unit,
     onElevenLabsVoice: (String) -> Unit,
     onAddressAs: (String) -> Unit,
@@ -68,7 +70,7 @@ fun SettingsScreen(
 
         HorizontalDivider()
 
-        Text("Modo híbrido (nube gratuita)", style = MaterialTheme.typography.titleSmall)
+        Text("Modo híbrido (nube)", style = MaterialTheme.typography.titleSmall)
         SwitchRow(
             title = "Modo Nube",
             subtitle = "Manda primero a la nube lo que no sea un comando. Si falla, intenta el dispositivo.",
@@ -77,7 +79,7 @@ fun SettingsScreen(
         )
         Text(
             if (ui.configuredCloudProviders.isEmpty()) {
-                "No hay proveedores configurados. Pegá al menos una API Key gratuita abajo."
+                "No hay proveedores configurados. Entrá a Proveedores de IA y cargá al menos una API Key (varios tienen nivel gratuito; depende de tu plan)."
             } else {
                 "Proveedores listos (en orden): ${ui.configuredCloudProviders.joinToString(" → ")}."
             },
@@ -90,21 +92,64 @@ fun SettingsScreen(
         )
 
         Text(
-            "Las respuestas de la nube usan proveedores gratuitos compatibles con OpenAI. " +
-                "Si uno devuelve 429/402, Jarvis salta al siguiente automáticamente.",
+            "Las respuestas de la nube usan proveedores compatibles con OpenAI. La app no " +
+                "promete cuotas: si uno devuelve 429/402 o la clave es rechazada, Jarvis salta " +
+                "al siguiente proveedor habilitado. Verificá el plan de cada proveedor.",
             style = MaterialTheme.typography.bodySmall,
         )
 
-        CloudKey.entries.forEach { key ->
-            SecretField(
-                label = key.label,
-                value = ui.cloudKeys[key].orEmpty(),
-                onValueChange = { onCloudKey(key, it) },
-            )
+        OutlinedButton(
+            onClick = onOpenProviders,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Administrar proveedores de IA")
         }
         Text(
-            "Claves gratis: openrouter.ai/keys · console.groq.com/keys · " +
-                "huggingface.co/settings/tokens · platform.moonshot.ai · open.bigmodel.cn",
+            "Ahí podés cargar claves cifradas, ordenar la prioridad, descubrir modelos, " +
+                "ver contadores de uso y activar el modo privado.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        SwitchRow(
+            title = "Modo Agente (herramientas reales)",
+            subtitle = "El modelo de la nube puede ejecutar herramientas locales: hora, batería, " +
+                "memorias, notas, luces de Home Assistant y mensajes a dispositivos emparejados. " +
+                "Cada acción se ejecuta de verdad y se informa el resultado.",
+            checked = ui.agentEnabled,
+            onCheckedChange = onAgentMode,
+        )
+
+        HorizontalDivider()
+
+        Text("Integraciones locales", style = MaterialTheme.typography.titleSmall)
+        OutlinedButton(
+            onClick = onOpenHome,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Hogar inteligente (Home Assistant)")
+        }
+        Text(
+            if (ui.home.configured) {
+                "Home Assistant configurado. Entidades cargadas: ${ui.home.entities.size}."
+            } else {
+                "Conectá tu Home Assistant por la API REST con un token de larga duración. " +
+                    "El token se guarda cifrado con el Android Keystore."
+            },
+            style = MaterialTheme.typography.bodySmall,
+        )
+        OutlinedButton(
+            onClick = onOpenDevices,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Dispositivos y TV en la red local")
+        }
+        Text(
+            if (ui.devices.paired.isEmpty()) {
+                "Emparejá otro teléfono o Android TV en la misma red Wi-Fi. Sin nube, con " +
+                    "código de 6 dígitos y mensajes cifrados con AES-256-GCM."
+            } else {
+                "Dispositivos emparejados: ${ui.devices.paired.size}."
+            },
             style = MaterialTheme.typography.bodySmall,
         )
 
@@ -207,13 +252,16 @@ fun SettingsScreen(
         HorizontalDivider()
         Text("Honestidad / límites", style = MaterialTheme.typography.titleSmall)
         Text(
-            "• Sin Modo Nube, la inferencia es 100% local (llama.cpp + GGUF).\n" +
+            "• El cerebro es la nube: proveedores compatibles con OpenAI. El motor llama.cpp/GGUF " +
+                "local está desactivado en esta build.\n" +
                 "• Con Modo Nube, el texto de la consulta viaja al proveedor elegido. No se envían claves a otros proveedores.\n" +
-                "• La primera respuesta local puede tardar: cargar el modelo es pesado en CPU móvil.\n" +
-                "• Modelos grandes (1.5B) pueden fallar por RAM en dispositivos de 4 GB.\n" +
-                "• La voz en la nube usa ElevenLabs; si falla, se usa el TTS del sistema Android.\n" +
-                "• Las claves se guardan en las preferencias privadas de esta app. Para producción conviene usar Keystore.\n" +
-                "• El wake word es un scaffold: todavía no escucha en segundo plano.",
+                "• El Modo Agente ejecuta herramientas reales en el teléfono y en tu Home Assistant; no simula acciones.\n" +
+                "• Home Assistant se consulta directo por REST, sin servidores intermedios de Jarvis.\n" +
+                "• Los dispositivos se emparejan en la misma red local con un código de 6 dígitos; los mensajes van cifrados con AES-256-GCM.\n" +
+                "• La voz en la nube usa ElevenLabs; si falla o no hay cuota, se usa el TTS del sistema Android.\n" +
+                "• Las claves de proveedores y el token de Home Assistant se guardan cifrados con AES-GCM del Android Keystore; no se muestran de nuevo.\n" +
+                "• El catálogo de proveedores y sus URLs viven en app/src/main/assets/providers.json y se pueden importar desde la pantalla Proveedores.\n" +
+                "• El wake word sigue siendo un scaffold: todavía no escucha en segundo plano.",
             style = MaterialTheme.typography.bodySmall,
         )
     }

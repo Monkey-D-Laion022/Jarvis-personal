@@ -1,22 +1,22 @@
 package com.jarvis.android.core.ai
 
-import com.google.gson.annotations.SerializedName
-import com.jarvis.android.core.settings.CloudKey
+import com.jarvis.android.core.ai.providers.ChatApi
+import com.jarvis.android.core.ai.providers.OkHttpChatApi
+import com.jarvis.android.core.ai.providers.ProviderCatalog
+import com.jarvis.android.core.ai.providers.ProviderKeys
+import com.jarvis.android.core.ai.providers.ProviderRouter
+import com.jarvis.android.core.ai.providers.ProviderStateStore
+import com.jarvis.android.core.ai.providers.RouterConfig
+import com.jarvis.android.core.ai.providers.RouterOutcome
 import com.jarvis.android.core.settings.SettingsStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
-import retrofit2.Response
-import retrofit2.Retrofit
-import retrofit2.converter.gson.GsonConverterFactory
-import retrofit2.http.Body
-import retrofit2.http.Header
-import retrofit2.http.HeaderMap
-import retrofit2.http.POST
-import retrofit2.http.Url
-import java.util.concurrent.TimeUnit
 
+/**
+ * Proveedor ya configurado, con la forma que consumía el código anterior.
+ * `apiKey` queda vacío a propósito: la clave vive cifrada y no se expone en la UI.
+ */
 data class CloudProvider(
     val id: String,
     val displayName: String,
@@ -27,83 +27,65 @@ data class CloudProvider(
 )
 
 sealed interface CloudAiResult {
-    data class Success(val text: String, val provider: String) : CloudAiResult
+    data class Success(
+        val text: String,
+        val provider: String,
+        val model: String? = null,
+    ) : CloudAiResult
+
     data class Failure(val message: String) : CloudAiResult
     data class NotConfigured(val message: String) : CloudAiResult
 }
 
-private data class OpenAiMessage(
-    val role: String,
-    val content: String,
-)
-
-private data class OpenAiChatRequest(
-    val model: String,
-    val messages: List<OpenAiMessage>,
-    val temperature: Double,
-    @SerializedName("max_tokens") val maxTokens: Int,
-)
-
-private data class OpenAiChoice(
-    val message: OpenAiMessage?,
-)
-
-private data class OpenAiChatResponse(
-    val choices: List<OpenAiChoice>?,
-)
-
-private interface OpenAiCompatibleApi {
-    @POST
-    suspend fun chatCompletion(
-        @Url url: String,
-        @Header("Authorization") authorization: String,
-        @HeaderMap extraHeaders: Map<String, String>,
-        @Body body: OpenAiChatRequest,
-    ): Response<OpenAiChatResponse>
-}
-
+/**
+ * Motor de nube. La selección real de proveedor/modelo la hace [ProviderRouter];
+ * esta clase conserva la API pública que ya usaba el resto de la app.
+ */
 class CloudAiEngine(
     private val settings: SettingsStore,
-    private val client: OkHttpClient = defaultClient(),
+    catalog: ProviderCatalog,
+    keys: ProviderKeys,
+    states: ProviderStateStore,
+    api: ChatApi = OkHttpChatApi(),
 ) : AiEngine {
 
     override val id: String = "cloud"
 
-    private val api: OpenAiCompatibleApi = Retrofit.Builder()
-        .baseUrl("https://example.invalid/")
-        .client(client)
-        .addConverterFactory(GsonConverterFactory.create())
-        .build()
-        .create(OpenAiCompatibleApi::class.java)
+    private val router = ProviderRouter(
+        catalog = catalog,
+        keys = keys,
+        states = states,
+        api = api,
+        config = SettingsRouterConfig(settings),
+    )
 
-    fun configuredProviders(): List<CloudProvider> = providerCatalog().filter { it.apiKey.isNotBlank() }
+    fun configuredProviders(): List<CloudProvider> = router.configuredProviders().map { provider ->
+        CloudProvider(
+            id = provider.id,
+            displayName = provider.displayName,
+            endpoint = provider.chatUrl(),
+            model = provider.chatModels().firstOrNull()?.id.orEmpty(),
+            apiKey = "",
+            extraHeaders = provider.extraHeaders,
+        )
+    }
 
-    fun configuredProviderNames(): List<String> = configuredProviders().map { it.displayName }
+    fun configuredProviderNames(): List<String> = router.configuredProviderNames()
 
     suspend fun generateWithProvider(
         prompt: String,
         history: List<ChatTurn>,
+        systemPromptOverride: String? = null,
     ): CloudAiResult = withContext(Dispatchers.IO) {
-        val providers = configuredProviders()
-        if (providers.isEmpty()) {
-            return@withContext CloudAiResult.NotConfigured(
-                "Modo Nube activo, pero no hay API Keys configuradas en Ajustes.",
+        when (val outcome = router.generate(prompt, history, systemPromptOverride)) {
+            is RouterOutcome.Success -> CloudAiResult.Success(
+                text = outcome.text,
+                provider = outcome.providerName,
+                model = outcome.modelId,
             )
+            is RouterOutcome.AllFailed -> CloudAiResult.Failure(outcome.message)
+            is RouterOutcome.NotConfigured -> CloudAiResult.NotConfigured(outcome.message)
         }
-
-        val errors = mutableListOf<String>()
-        for (provider in providers) {
-            when (val result = callProvider(provider, prompt, history)) {
-                is CloudAiResult.Success -> return@withContext result
-                is CloudAiResult.Failure -> errors += "${provider.displayName}: ${result.message}"
-                is CloudAiResult.NotConfigured -> errors += "${provider.displayName}: ${result.message}"
-            }
-        }
-
-        CloudAiResult.Failure(
-            "Todos los proveedores de la nube fallaron. " +
-                errors.joinToString(" | ").take(700),
-        )
     }
 
     override suspend fun generate(prompt: String, history: List<ChatTurn>): AiResult =
@@ -113,134 +95,17 @@ class CloudAiEngine(
             is CloudAiResult.NotConfigured -> AiResult.Unavailable(result.message)
         }
 
-    private suspend fun callProvider(
-        provider: CloudProvider,
-        prompt: String,
-        history: List<ChatTurn>,
-    ): CloudAiResult {
-        return try {
-            val request = OpenAiChatRequest(
-                model = provider.model,
-                messages = buildMessages(prompt, history),
-                temperature = settings.temperature.toDouble(),
-                maxTokens = settings.maxTokens.coerceIn(64, 2048),
-            )
-
-            val response = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
-                api.chatCompletion(
-                    url = provider.endpoint,
-                    authorization = "Bearer ${provider.apiKey}",
-                    extraHeaders = provider.extraHeaders,
-                    body = request,
-                )
-            } ?: return CloudAiResult.Failure("timeout de ${PROVIDER_TIMEOUT_MS / 1000}s")
-
-            if (!response.isSuccessful) {
-                val detail = runCatching { response.errorBody()?.string() }.getOrNull()
-                    ?.take(240)
-                    .orEmpty()
-                val suffix = if (detail.isBlank()) "" else ": $detail"
-                return CloudAiResult.Failure("HTTP ${response.code()}$suffix")
-            }
-
-            val text = response.body()
-                ?.choices
-                ?.firstOrNull()
-                ?.message
-                ?.content
-                ?.trim()
-                .orEmpty()
-
-            if (text.isBlank()) {
-                CloudAiResult.Failure("respuesta vacía")
-            } else {
-                CloudAiResult.Success(text, provider.displayName)
-            }
-        } catch (c: kotlinx.coroutines.CancellationException) {
-            throw c
-        } catch (t: Throwable) {
-            CloudAiResult.Failure(t.message ?: t::class.java.simpleName)
-        }
-    }
-
-    private fun buildMessages(prompt: String, history: List<ChatTurn>): List<OpenAiMessage> {
-        val addressBlock = settings.addressAs
-            .takeIf { it.isNotBlank() }
-            ?.let { "\nEl usuario prefiere que lo llames «$it» cuando sea natural." }
-            .orEmpty()
-        val messages = mutableListOf(
-            OpenAiMessage("system", settings.cloudSystemPrompt + addressBlock),
-        )
-
-        val turns = if (
-            history.lastOrNull()?.fromUser == true &&
-            history.last().text.trim() == prompt.trim()
-        ) {
-            history.dropLast(1)
-        } else {
-            history
-        }
-
-        turns.takeLast(12).forEach { turn ->
-            messages += OpenAiMessage(
-                role = if (turn.fromUser) "user" else "assistant",
-                content = turn.text,
-            )
-        }
-        messages += OpenAiMessage("user", prompt.trim())
-        return messages
-    }
-
-    private fun providerCatalog(): List<CloudProvider> = listOf(
-        CloudProvider(
-            id = CloudKey.OPENROUTER.name.lowercase(),
-            displayName = "OpenRouter",
-            endpoint = "https://openrouter.ai/api/v1/chat/completions",
-            model = "openrouter/free",
-            apiKey = settings.apiKeyFor(CloudKey.OPENROUTER),
-            extraHeaders = mapOf(
-                "HTTP-Referer" to "https://github.com/Monkey-D-Laion022/Jarvis-personal",
-                "X-Title" to "Jarvis Local",
-            ),
-        ),
-        CloudProvider(
-            id = CloudKey.GROQ.name.lowercase(),
-            displayName = "Groq",
-            endpoint = "https://api.groq.com/openai/v1/chat/completions",
-            model = "llama-3.1-8b-instant",
-            apiKey = settings.apiKeyFor(CloudKey.GROQ),
-        ),
-        CloudProvider(
-            id = CloudKey.HUGGINGFACE.name.lowercase(),
-            displayName = "Hugging Face",
-            endpoint = "https://router.huggingface.co/v1/chat/completions",
-            model = "meta-llama/Llama-3.1-8B-Instruct",
-            apiKey = settings.apiKeyFor(CloudKey.HUGGINGFACE),
-        ),
-        CloudProvider(
-            id = CloudKey.KIMI.name.lowercase(),
-            displayName = "Kimi (Moonshot)",
-            endpoint = "https://api.moonshot.ai/v1/chat/completions",
-            model = "moonshot-v1-8k",
-            apiKey = settings.apiKeyFor(CloudKey.KIMI),
-        ),
-        CloudProvider(
-            id = CloudKey.GLM.name.lowercase(),
-            displayName = "GLM (Zhipu)",
-            endpoint = "https://open.bigmodel.cn/api/paas/v4/chat/completions",
-            model = "glm-4-flash",
-            apiKey = settings.apiKeyFor(CloudKey.GLM),
-        ),
-    )
-
     companion object {
-        private const val PROVIDER_TIMEOUT_MS = 20_000L
-
-        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .callTimeout(75, TimeUnit.SECONDS)
-            .build()
+        fun defaultClient(): OkHttpClient = OkHttpChatApi.defaultClient()
     }
+}
+
+private class SettingsRouterConfig(
+    private val settings: SettingsStore,
+) : RouterConfig {
+    override val temperature: Float get() = settings.temperature
+    override val maxTokens: Int get() = settings.maxTokens
+    override val cloudSystemPrompt: String get() = settings.cloudSystemPrompt
+    override val addressAs: String get() = settings.addressAs
+    override val privateMode: Boolean get() = settings.cloudPrivateMode
 }

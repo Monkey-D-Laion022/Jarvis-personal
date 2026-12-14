@@ -1,9 +1,16 @@
 package com.jarvis.android.core.agent
 
+import com.google.gson.JsonParser
+
 class AgentRouter(private val tools: ToolRegistry) {
 
     suspend fun tryHandleLocally(text: String): String? {
         val t = text.lowercase().trim()
+
+        if (tools.isAvailable("home_control")) {
+            homeCommand(text)?.let { return it }
+        }
+
         return when {
             Regex("""\b(qué hora|que hora|hora es|hora actual)\b""").containsMatchIn(t) ->
                 tools.execute(ToolCall("get_time", emptyMap()))
@@ -23,25 +30,81 @@ class AgentRouter(private val tools: ToolRegistry) {
                 tools.execute(ToolCall("note_save", mapOf("text" to text.substringAfter("guarda nota ").trim())))
             t == "notas" || t == "mis notas" || t == "lista de notas" ->
                 tools.execute(ToolCall("notes_list", emptyMap()))
+            t == "estado de la casa" || t == "lista de dispositivos" ->
+                tools.execute(ToolCall("home_list", emptyMap()))
             else -> null
         }
     }
 
     suspend fun handleToolCall(text: String): String? {
-        val regex = Regex("""\[\[tool:([a-zA-Z0-9_]+)\|(\{.*?\})\]\]""")
-        val match = regex.find(text) ?: return null
-        val name = match.groupValues[1]
-        val argsJson = match.groupValues[2]
-        val args = parseArgs(argsJson)
-        return tools.execute(ToolCall(name, args))
+        val call = extractToolCall(text) ?: return null
+        return tools.execute(call)
     }
 
-    private fun parseArgs(json: String): Map<String, String> {
-        val result = mutableMapOf<String, String>()
-        val regex = Regex(""""([^"]+)"\s*:\s*"([^"]*)"""")
-        regex.findAll(json).forEach { m ->
-            result[m.groupValues[1]] = m.groupValues[2]
+    private suspend fun homeCommand(text: String): String? {
+        val raw = text.trim()
+        val lower = raw.lowercase()
+        if (lower == "estado de la casa" || lower == "lista de dispositivos") {
+            return tools.execute(ToolCall("home_list", emptyMap()))
         }
-        return result
+
+        val scene = Regex(
+            """^\s*(?:activ[aá]r?|ejecut[aá]r?|pon(?:er)?|escena)\s+(?:la\s+)?(?:escena\s+)?(.+)$""",
+            RegexOption.IGNORE_CASE,
+        ).find(raw)
+        if (scene != null && (lower.contains("escena") || lower.startsWith("activ"))) {
+            val name = scene.groupValues[1].trim()
+            if (name.isNotBlank()) {
+                return tools.execute(ToolCall("home_scene", mapOf("name" to name)))
+            }
+        }
+
+        val on = Regex(
+            """^\s*(prende|prendé|enciende|encendé|activa|activá)\s+(.+)$""",
+            RegexOption.IGNORE_CASE,
+        ).find(raw)
+        if (on != null) {
+            val entity = on.groupValues[2].trim()
+            if (entity.isNotBlank()) {
+                return tools.execute(
+                    ToolCall("home_control", mapOf("entity" to entity, "action" to "on")),
+                )
+            }
+        }
+
+        val off = Regex(
+            """^\s*(apaga|apagá|desactiva|desactivá)\s+(.+)$""",
+            RegexOption.IGNORE_CASE,
+        ).find(raw)
+        if (off != null) {
+            val entity = off.groupValues[2].trim()
+            if (entity.isNotBlank()) {
+                return tools.execute(
+                    ToolCall("home_control", mapOf("entity" to entity, "action" to "off")),
+                )
+            }
+        }
+
+        return null
     }
-                          }
+
+    companion object {
+        private val TOOL_TAG = Regex(
+            """\[\[tool:([a-zA-Z0-9_]+)\|(\{[^{}]*\})\]\]""",
+            RegexOption.DOT_MATCHES_ALL,
+        )
+
+        fun extractToolCall(text: String): ToolCall? {
+            val match = TOOL_TAG.find(text) ?: return null
+            val name = match.groupValues[1]
+            val rawArgs = match.groupValues[2]
+            val args = runCatching {
+                val obj = JsonParser.parseString(rawArgs).asJsonObject
+                obj.entrySet().associate { (key, value) ->
+                    key to if (value.isJsonPrimitive) value.asString else value.toString()
+                }
+            }.getOrDefault(emptyMap())
+            return ToolCall(name, args)
+        }
+    }
+}

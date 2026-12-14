@@ -56,6 +56,26 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_USE_CLOUD, false)
         set(value) { prefs.edit().putBoolean(KEY_USE_CLOUD, value).apply() }
 
+    /** F6: usar el bucle de agente con herramientas sobre el proveedor de nube. */
+    var agentEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AGENT_ENABLED, false)
+        set(value) { prefs.edit().putBoolean(KEY_AGENT_ENABLED, value).apply() }
+
+    /** F5: URL base de Home Assistant, por ejemplo http://192.168.0.10:8123 */
+    var homeAssistantUrl: String
+        get() = prefs.getString(KEY_HOME_URL, "").orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_HOME_URL, value.trim().trimEnd('/').take(300)).apply()
+        }
+
+    /**
+     * Modo privado: no se envía el historial al proveedor, solo el prompt actual.
+     * No evita que el proveedor reciba el texto actual ni cambia sus políticas.
+     */
+    var cloudPrivateMode: Boolean
+        get() = prefs.getBoolean(KEY_CLOUD_PRIVATE, false)
+        set(value) { prefs.edit().putBoolean(KEY_CLOUD_PRIVATE, value).apply() }
+
     var useCloudVoice: Boolean
         get() = prefs.getBoolean(KEY_USE_CLOUD_VOICE, false)
         set(value) { prefs.edit().putBoolean(KEY_USE_CLOUD_VOICE, value).apply() }
@@ -141,6 +161,9 @@ class SettingsStore(context: Context) {
         private const val KEY_VOICE = "voice_enabled"
         private const val KEY_USE_LLM = "use_llm_for_chat"
         private const val KEY_USE_CLOUD = "use_cloud_mode"
+        private const val KEY_AGENT_ENABLED = "agent_enabled"
+        private const val KEY_HOME_URL = "home_assistant_url"
+        private const val KEY_CLOUD_PRIVATE = "cloud_private_mode"
         private const val KEY_USE_CLOUD_VOICE = "use_cloud_voice"
         private const val KEY_CLOUD_VOICE_PROVIDER = "cloud_voice_provider"
         private const val KEY_ELEVENLABS_KEY = "elevenlabs_api_key"
@@ -161,7 +184,7 @@ Herramientas disponibles: get_time, get_date, get_device_info, get_battery, calc
 
         const val DEFAULT_CLOUD_SYSTEM_PROMPT = """Eres Jarvis, un asistente personal híbrido. Esta respuesta se está generando en la nube porque el usuario activó el Modo Nube o porque la consulta es compleja.
 Respondé en español claro, breve y honesto.
-No inventes acciones: no podés controlar luces, televisores, apps, llamadas, alarmas ni el teléfono. Si te lo piden, decilo.
+No inventes acciones. En el chat normal no podés controlar luces, televisores, apps, llamadas, alarmas ni el teléfono. Si el usuario activó el Modo Agente y hay herramientas disponibles, el sistema te lo indicará con instrucciones específicas.
 No digas que buscaste en Internet si no tenés una herramienta para hacerlo. Si no sabés algo o podés estar desactualizado, aclaralo.
 No reveles claves ni datos internos de configuración."""
     }

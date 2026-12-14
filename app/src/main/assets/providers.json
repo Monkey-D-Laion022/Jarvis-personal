@@ -1,0 +1,220 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-14",
+  "note": "Solo se incluyen URLs y modelos confirmados en documentación oficial. dataPolicy queda en UNKNOWN hasta verificar los términos de cada proveedor; el usuario puede editarlo en el JSON importado.",
+  "providers": [
+    {
+      "id": "google",
+      "displayName": "Google AI Studio (Gemini)",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "chatPath": "/chat/completions",
+      "supportsModelDiscovery": false,
+      "apiKeyUrl": "https://aistudio.google.com/apikey",
+      "docsUrl": "https://ai.google.dev/gemini-api/docs/openai",
+      "dataPolicy": "UNKNOWN",
+      "notes": "Compatibilidad OpenAI documentada por Google. Los IDs de modelo cambian con el tiempo y la disponibilidad/cuota depende de tu plan.",
+      "models": [
+        {
+          "id": "gemini-4-hydrogen",
+          "displayName": "Gemini 4 Hydrogen",
+          "capabilities": ["CHAT", "FAST"]
+        },
+        {
+          "id": "gemini-4-neon",
+          "displayName": "Gemini 4 Neon",
+          "capabilities": ["CHAT", "REASONING"]
+        },
+        {
+          "id": "gemini-4-carbon",
+          "displayName": "Gemini 4 Carbon",
+          "capabilities": ["CHAT", "REASONING"]
+        }
+      ]
+    },
+    {
+      "id": "groq",
+      "displayName": "Groq",
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "chatPath": "/chat/completions",
+      "modelsPath": "/models",
+      "supportsModelDiscovery": true,
+      "apiKeyUrl": "https://console.groq.com/keys",
+      "docsUrl": "https://console.groq.com/docs/openai",
+      "dataPolicy": "UNKNOWN",
+      "notes": "Endpoint OpenAI-compatible. Los modelos sembrados aparecen en la lista oficial; usá Descubrir modelos para ver los disponibles en tu cuenta y plan.",
+      "models": [
+        {
+          "id": "openai/gpt-oss-120b",
+          "displayName": "GPT-OSS 120B",
+          "capabilities": ["CHAT", "REASONING"]
+        },
+        {
+          "id": "openai/gpt-oss-20b",
+          "displayName": "GPT-OSS 20B",
+          "capabilities": ["CHAT", "FAST"]
+        }
+      ]
+    },
+    {
+      "id": "cerebras",
+      "displayName": "Cerebras",
+      "baseUrl": "https://api.cerebras.ai/v1",
+      "chatPath": "/chat/completions",
+      "modelsPath": "/models",
+      "supportsModelDiscovery": true,
+      "apiKeyUrl": "https://cloud.cerebras.ai",
+      "docsUrl": "https://inference-docs.cerebras.ai/quickstart",
+      "dataPolicy": "UNKNOWN",
+      "notes": "Modelos de la lista pública de Shared Inference; usá Descubrir modelos para ver la lista vigente de tu cuenta.",
+      "models": [
+        {
+          "id": "qwen-3.8-27b",
+          "displayName": "Qwen 3.8 27B",
+          "capabilities": ["CHAT", "FAST", "REASONING"]
+        },
+        {
+          "id": "gpt-oss-120b",
+          "displayName": "GPT-OSS 120B",
+          "capabilities": ["CHAT", "REASONING"]
+        }
+      ]
+    },
+    {
+      "id": "openrouter",
+      "displayName": "OpenRouter",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "chatPath": "/chat/completions",
+      "modelsPath": "/models",
+      "supportsModelDiscovery": true,
+      "apiKeyUrl": "https://openrouter.ai/keys",
+      "docsUrl": "https://openrouter.ai/docs/guides/routing/routers/free-router",
+      "dataPolicy": "UNKNOWN",
+      "extraHeaders": {
+        "HTTP-Referer": "https://github.com/Monkey-D-Laion022/Jarvis-personal",
+        "X-Title": "Jarvis Personal"
+      },
+      "notes": "openrouter/free es el Free Models Router oficial y solo cae a otros modelos gratuitos.",
+      "models": [
+        {
+          "id": "openrouter/free",
+          "displayName": "OpenRouter Free Router",
+          "capabilities": ["CHAT", "FAST"]
+        },
+        {
+          "id": "meta-llama/llama-3.2-3b-instruct:free",
+          "displayName": "Llama 3.2 3B Instruct (free)",
+          "capabilities": ["CHAT", "FAST"]
+        }
+      ]
+    },
+    {
+      "id": "mistral",
+      "displayName": "Mistral AI",
+      "baseUrl": "https://api.mistral.ai/v1",
+      "chatPath": "/chat/completions",
+      "modelsPath": "/models",
+      "supportsModelDiscovery": true,
+      "apiKeyUrl": "https://console.mistral.ai",
+      "docsUrl": "https://docs.mistral.ai/inference/quickstarts/send-your-first-request",
+      "dataPolicy": "UNKNOWN",
+      "notes": "mistral-small-latest aparece en el quickstart oficial.",
+      "models": [
+        {
+          "id": "mistral-small-latest",
+          "displayName": "Mistral Small (latest)",
+          "capabilities": ["CHAT", "FAST"]
+        }
+      ]
+    },
+    {
+      "id": "nvidia",
+      "displayName": "NVIDIA NIM",
+      "baseUrl": "https://integrate.api.nvidia.com/v1",
+      "chatPath": "/chat/completions",
+      "modelsPath": "/models",
+      "supportsModelDiscovery": true,
+      "apiKeyUrl": "https://build.nvidia.com",
+      "docsUrl": "https://docs.api.nvidia.com/nim/reference/llm-apis",
+      "dataPolicy": "UNKNOWN",
+      "notes": "Los IDs incluyen el namespace del autor, por ejemplo meta/llama-3.1-8b-instruct.",
+      "models": [
+        {
+          "id": "meta/llama-3.1-8b-instruct",
+          "displayName": "Llama 3.1 8B Instruct",
+          "capabilities": ["CHAT", "FAST"]
+        },
+        {
+          "id": "openai/gpt-oss-120b",
+          "displayName": "GPT-OSS 120B",
+          "capabilities": ["CHAT", "REASONING"]
+        }
+      ]
+    },
+    {
+      "id": "huggingface",
+      "displayName": "Hugging Face Router",
+      "baseUrl": "https://router.huggingface.co/v1",
+      "chatPath": "/chat/completions",
+      "supportsModelDiscovery": false,
+      "apiKeyUrl": "https://huggingface.co/settings/tokens",
+      "docsUrl": "https://huggingface.co/docs/inference-providers",
+      "dataPolicy": "UNKNOWN",
+      "notes": "Router OpenAI-compatible oficial; el modelo sembrado aparece en la guía de Inference Providers. Requiere token con permiso de Inference Providers y créditos o plan.",
+      "models": [
+        {
+          "id": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "displayName": "DeepSeek V4.1 Flash",
+          "capabilities": ["CHAT", "FAST"]
+        }
+      ]
+    },
+    {
+      "id": "kimi",
+      "displayName": "Kimi (Moonshot)",
+      "baseUrl": "https://api.moonshot.ai/v1",
+      "chatPath": "/chat/completions",
+      "modelsPath": "/models",
+      "supportsModelDiscovery": true,
+      "apiKeyUrl": "https://platform.moonshot.ai",
+      "docsUrl": "https://platform.moonshot.ai/docs/api/chat",
+      "dataPolicy": "UNKNOWN",
+      "notes": "kimi-k3.1-pro y kimi-k3 aparecen en la referencia oficial de Chat Completions.",
+      "models": [
+        {
+          "id": "kimi-k3.1-pro",
+          "displayName": "Kimi K3.1 Pro",
+          "capabilities": ["CHAT", "REASONING"]
+        },
+        {
+          "id": "kimi-k3",
+          "displayName": "Kimi K3",
+          "capabilities": ["CHAT", "REASONING"]
+        }
+      ]
+    },
+    {
+      "id": "zai",
+      "displayName": "Z.AI (GLM)",
+      "baseUrl": "https://api.z.ai/api/paas/v4",
+      "chatPath": "/chat/completions",
+      "modelsPath": "/models",
+      "supportsModelDiscovery": true,
+      "apiKeyUrl": "https://z.ai",
+      "docsUrl": "https://docs.z.ai/guides/llm/glm-5.4",
+      "dataPolicy": "UNKNOWN",
+      "notes": "La documentación oficial muestra api.z.ai; open.bigmodel.cn es el dominio para China. Usá Descubrir modelos para ver la lista vigente.",
+      "models": [
+        {
+          "id": "glm-5.4",
+          "displayName": "GLM-5.4",
+          "capabilities": ["CHAT", "REASONING"]
+        },
+        {
+          "id": "glm-5.3-flash",
+          "displayName": "GLM-5.3 Flash",
+          "capabilities": ["CHAT", "FAST"]
+        }
+      ]
+    }
+  ]
+}
